@@ -1,0 +1,36 @@
+{
+  "name": "bun-local-lru-cache",
+  "version": "1.0.0",
+  "description": "A fast, memory-lean LRU cache for Node.js and Bun. API-compatible with lru-cache v11.",
+  "keywords": ["lru", "cache", "ttl", "bun"],
+  "license": "BlueOak-1.0.0",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "bun": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist", "src"],
+  "engines": {
+    "node": ">=20",
+    "bun": ">=1.2"
+  },
+  "scripts": {
+    "build": "tsc",
+    "prepack": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test 'test/*.test.ts' && bun test",
+    "bench": "node bench/index.ts && bun bench/index.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.18.0",
+    "lru-cache": "^11.2.0",
+    "mitata": "^1.0.34",
+    "typescript": "^7.0.0"
+  }
+}
