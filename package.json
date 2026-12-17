@@ -1,8 +1,32 @@
 {
-  "name": "bun-local-lru-cache",
+  "name": "bun-lru-cache",
   "version": "1.0.0",
-  "description": "A fast, memory-lean LRU cache for Node.js and Bun. API-compatible with lru-cache v11.",
-  "keywords": ["lru", "cache", "ttl", "bun"],
+  "description": "Fast, memory-lean LRU cache for Bun and Node.js. A drop-in replacement for lru-cache v11, in TypeScript with zero dependencies.",
+  "keywords": [
+    "lru",
+    "lru-cache",
+    "cache",
+    "lru cache",
+    "bun",
+    "node",
+    "nodejs",
+    "typescript",
+    "ttl",
+    "memoize",
+    "memoization",
+    "fetch",
+    "in-memory cache",
+    "eviction",
+    "zero-dependency"
+  ],
+  "homepage": "https://github.com/junyeongCHOI/bun-lru-cache#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/junyeongCHOI/bun-lru-cache.git"
+  },
+  "bugs": {
+    "url": "https://github.com/junyeongCHOI/bun-lru-cache/issues"
+  },
   "license": "BlueOak-1.0.0",
   "type": "module",
   "sideEffects": false,
@@ -15,14 +39,17 @@
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "files": ["dist", "src"],
+  "files": [
+    "dist",
+    "src"
+  ],
   "engines": {
     "node": ">=20",
     "bun": ">=1.2"
   },
   "scripts": {
     "build": "tsc",
-    "prepack": "tsc",
+    "prepare": "tsc",
     "typecheck": "tsc --noEmit",
     "test": "node --test 'test/*.test.ts' && bun test",
     "bench": "node bench/index.ts && bun bench/index.ts"

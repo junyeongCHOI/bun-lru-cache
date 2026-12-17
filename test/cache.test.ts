@@ -29,15 +29,31 @@ test('validates options', () => {
 
 test('exposes options', () => {
   const perf = clock()
-  const dispose = () => {}
-  const c = new LRUCache<string, number>({ max: 3, maxSize: 9, sizeCalculation: () => 1, dispose, perf })
+  const [dispose, disposeAfter, onInsert, memoMethod] = [() => {}, () => {}, () => {}, () => 1]
+  const c = new LRUCache<string, number>({
+    max: 3,
+    maxSize: 9,
+    sizeCalculation: () => 1,
+    dispose,
+    disposeAfter,
+    onInsert,
+    memoMethod,
+    perf,
+  })
   assert.equal(c.max, 3)
   assert.equal(c.maxSize, 9)
   assert.equal(c.maxEntrySize, 9)
   assert.equal(c.dispose, dispose)
+  assert.equal(c.disposeAfter, disposeAfter)
+  assert.equal(c.onInsert, onInsert)
+  assert.equal(c.memoMethod, memoMethod)
   assert.equal(c.perf, perf)
   assert.equal(c.fetchMethod, undefined)
+  assert.equal(c.ttlResolution, 1)
   assert.equal(Object.prototype.toString.call(c), '[object LRUCache]')
+  // an invalid ttlResolution falls back to 1
+  assert.equal(new LRUCache({ max: 1, ttlResolution: -5 }).ttlResolution, 1)
+  assert.equal(new LRUCache({ max: 1, ttlResolution: 0 }).ttlResolution, 0)
 })
 
 test('get, set, has, peek, delete, clear', () => {
@@ -189,6 +205,8 @@ test('rejects bad sizes', () => {
   assert.throws(() => sized.set('a', 'b'), /invalid size value/)
   const bad = new LRUCache<string, string>({ maxSize: 10, sizeCalculation: () => 0 })
   assert.throws(() => bad.set('a', 'b'), /sizeCalculation return invalid/)
+  assert.throws(() => sized.set('a', 'b', { sizeCalculation: 1 as never }), /sizeCalculation must be a function/)
+  assert.equal(sized.size, 0)
 })
 
 test('dispose, disposeAfter and onInsert get the reason', () => {

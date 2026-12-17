@@ -87,6 +87,7 @@ test('a pending fetch with no stale value is invisible', async () => {
   assert.equal(c.size, 1)
   assert.deepEqual([...c.keys()], [])
   assert.deepEqual(c.dump(), [])
+  assert.equal(c.info('a'), undefined)
   resolve(1)
   assert.equal(await p, 1)
   assert.deepEqual([...c.keys()], ['a'])
@@ -244,6 +245,33 @@ test('evicting, deleting or replacing a pending fetch aborts it', async () => {
   assert.deepEqual(reasons, ['evicted', 'deleted', 'replaced'])
 })
 
+test('a signal aborted before fetch', async () => {
+  const seen: boolean[] = []
+  const c = new LRUCache<string, number>({
+    max: 10,
+    fetchMethod: (_k, _s, { signal }) => (seen.push(signal.aborted), 1),
+  })
+  await assert.rejects(c.fetch('a', { signal: AbortSignal.abort(new Error('early')) }), /early/)
+  assert.deepEqual(seen, [true])
+  assert.equal(c.has('a'), false)
+
+  // with allowStaleOnFetchAbort the stale value is returned, and a sync result still lands
+  const perf = { t: 1000, now: () => perf.t }
+  const s = new LRUCache<string, number>({
+    max: 10,
+    ttl: 10,
+    ttlResolution: 0,
+    perf,
+    allowStaleOnFetchAbort: true,
+    fetchMethod: () => 2,
+  })
+  s.set('a', 1)
+  perf.t += 11
+  assert.equal(await s.fetch('a', { signal: AbortSignal.abort() }), 1)
+  await later()
+  assert.equal(s.get('a'), 2)
+})
+
 test('staleFetchTimeout serves the stale value, then updates', async () => {
   const perf = { t: 1000, now: () => perf.t }
   let n = 0
@@ -265,6 +293,14 @@ test('staleFetchTimeout serves the stale value, then updates', async () => {
   assert.equal(s.fetchTimedOut, true)
   await later(80)
   assert.equal(c.get('a'), 2)
+
+  // an abort after the timeout does not stop the update
+  perf.t += 11
+  const ac = new AbortController()
+  assert.equal(await c.fetch('a', { signal: ac.signal }), 2)
+  ac.abort()
+  await later(80)
+  assert.equal(c.get('a'), 3)
 })
 
 test('a dispose error while fetching a missing key does not lose the fetch', async () => {
@@ -290,8 +326,11 @@ test('memo computes once, and again on forceRefresh', () => {
   const s: LRUCache.Status<string, string> = {}
   assert.equal(c.memo('a', { context: 1, status: s }), 'a:1:undefined')
   assert.equal(s.memo, 'miss')
-  assert.equal(c.memo('a', { context: 2 }), 'a:1:undefined')
-  assert.equal(c.memo('a', { context: 3, forceRefresh: true }), 'a:3:a:1:undefined')
+  assert.equal(c.memo('a', { context: 2, status: s }), 'a:1:undefined')
+  assert.equal(s.memo, 'hit')
+  const r: LRUCache.Status<string, string> = {}
+  assert.equal(c.memo('a', { context: 3, forceRefresh: true, status: r }), 'a:3:a:1:undefined')
+  assert.deepEqual([r.memo, r.forceRefresh], ['miss', true])
   assert.equal(calls, 2)
   assert.throws(() => new LRUCache<string, string>({ max: 1 }).memo('a'), /no memoMethod provided to constructor/)
 })

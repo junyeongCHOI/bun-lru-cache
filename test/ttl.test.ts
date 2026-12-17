@@ -83,6 +83,19 @@ test('per-entry ttl, noUpdateTTL and getRemainingTTL', () => {
   assert.equal(plain.get('a'), 1)
 })
 
+test('TTLs survive storage growth', () => {
+  const { c, perf } = setup({ max: 100 })
+  for (let i = 0; i < 40; i++) {
+    c.set(String(i), i)
+    perf.t++
+  }
+  // slots grew from 16 to 64 while TTLs were tracked
+  assert.equal(c.getRemainingTTL('0'), 10 - 40)
+  assert.equal(c.getRemainingTTL('39'), 9)
+  assert.equal(c.get('35'), 35)
+  assert.equal(c.get('25'), undefined)
+})
+
 test('a ttl that starts at time 0 expires', () => {
   const { c, perf } = setup()
   perf.t = 0
@@ -136,6 +149,24 @@ test('ttlAutopurge deletes entries when they expire', () => {
     c.clear()
     tick(20)
     assert.equal(log.length, 4)
+
+    // set replaces the timer; ttl 0 removes it
+    c.set('e', 5)
+    tick(5)
+    c.set('e', 6, { ttl: 20 })
+    c.set('f', 7)
+    c.set('f', 8, { ttl: 0 })
+    tick(10)
+    assert.equal(c.size, 2)
+    tick(11)
+    assert.deepEqual(log.slice(4), [
+      ['e', 'set'],
+      ['f', 'set'],
+      ['e', 'expire'],
+    ])
+    assert.equal(c.get('f'), 8)
+    assert.equal(mock.timers.runAll(), undefined)
+    assert.equal(c.size, 1)
   } finally {
     mock.timers.reset()
   }

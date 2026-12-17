@@ -561,6 +561,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
    * call returns the next slot, or -1 at the end. The caller may get, set or
    * delete between calls; each slot is still visited at most once. Slots are
    * re-validated and visits tracked only once the order has changed.
+   * `once: false` skips that tracking, for callers that only delete.
    */
   #walk(rev: boolean, allowStale = this.allowStale, once = true): () => number {
     const moves = this.#moves
@@ -685,8 +686,8 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     if (t) this.#exp![i] = this.#perf.now() + t
   }
 
-  // Purge ms after now, when stale: 1ms after expiry. NaN: no timer.
-  // Delays above 2^31-1 would fire at once, so cap them.
+  // Purge slot i in ms + 1 (1ms after it expires), or never if ms is NaN.
+  // Delays above 2^31-1 fire at once, so they are capped; #purge re-arms.
   #arm(i: number, ms: number) {
     const t = this.#timers!
     if (t[i]) clearTimeout(t[i])
@@ -978,6 +979,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     return this.#set(k, v, o)
   }
 
+  // bf: the fetch storing its own result, which must not be aborted as replaced
   #set(k: K, v: V | BF<V> | undefined, o: LRUCache.SetOptions<K, V, FC>, bf?: BF<V>): this {
     const s = o.status
     if (v === undefined) {
@@ -1061,8 +1063,8 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     options: LRUCache.FetchOptions<K, V, FC>,
     context: FC,
   ): BF<V> {
-    const v = i === undefined ? undefined : this.#vals[i]
-    if (v instanceof BF) return v
+    // fetch() has handled pending fetches: this is a value or nothing
+    const v = i === undefined ? undefined : (this.#vals[i] as V)
     const ac = new AbortController()
     const { signal } = options
     // Forward the caller's abort. Both listeners are removed on settle, so a
@@ -1423,9 +1425,8 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   dump(): [K, LRUCache.Entry<V>][] {
     const arr: [K, LRUCache.Entry<V>][] = []
     for (let n = this.#walk(true, true), i: number; (i = n()) !== -1; ) {
-      const k = this.#keys[i]
       const value = this.#value(i)
-      if (value === undefined || k === undefined) continue
+      if (value === undefined) continue
       const e: LRUCache.Entry<V> = { value }
       if (this.#ttls) {
         const t = this.#ttls[i]!
@@ -1433,7 +1434,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
         e.start = Math.floor(Date.now() - (this.#perf.now() - (t ? this.#exp![i]! - t : 0)))
       }
       if (this.#sizes) e.size = this.#sizes[i]
-      arr.push([k, e])
+      arr.push([this.#keys[i]!, e])
     }
     return arr
   }
