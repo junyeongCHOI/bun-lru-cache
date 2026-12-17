@@ -54,6 +54,9 @@ each option in detail; every option also has a one-line doc comment in the types
 Most methods take an optional `status` object and fill it in with what happened: hit, miss or
 stale, TTL details, sizes, and the state of a fetch.
 
+`dispose` runs before the entry is fully removed, so it must not change the cache. To set or
+delete entries in response, use `disposeAfter`, which runs once the operation is done.
+
 ## Differences from lru-cache
 
 - No `diagnostics_channel` metrics or tracing.
@@ -65,6 +68,14 @@ stale, TTL details, sizes, and the state of a fetch.
 - An entry whose TTL starts at time `0` on the `perf` clock expires. lru-cache treats it as having
   no TTL.
 - `dump()` gives `ttl: 0` for entries without a TTL. lru-cache can give `ttl: undefined, start: NaN`.
+- If `dispose`, `disposeAfter` or `onInsert` throws, the operation still completes, and every
+  callback still runs; then the first error is rethrown. In lru-cache a throwing callback can leave
+  the cache inconsistent: a wrong `calculatedSize`, or disposed values still in the cache.
+- With `ttlAutopurge`, pending timers do not keep a cache alive. Once the program drops the cache, it
+  is garbage collected and its timers are cleared. In lru-cache the cache and all its entries stay
+  in memory until the last timer fires, up to `ttl` later.
+- With `ttlAutopurge`, entries set with `start` or added by `load()` are purged when they expire.
+  lru-cache waits a full `ttl` from the time they were added.
 
 ## Performance
 

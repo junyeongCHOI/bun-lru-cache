@@ -1,5 +1,7 @@
 import { mock, test } from 'node:test'
 import assert from 'node:assert/strict'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { LRUCache } from '../src/index.ts'
 
 // A manual clock; ttlResolution 0 reads it on every check.
@@ -155,4 +157,40 @@ test('ttlResolution limits clock reads', () => {
   } finally {
     mock.timers.reset()
   }
+})
+
+test('ttlAutopurge purges as soon as a reset age expires', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const { c, perf } = setup({ ttlAutopurge: true })
+    const tick = () => {
+      perf.t++
+      mock.timers.tick(1)
+    }
+    c.set('a', 1)
+    tick()
+    // now expires at 1011, exactly when the first timer fires
+    c.get('a', { updateAgeOnGet: true })
+    while (perf.t < 1011) tick()
+    assert.equal(c.size, 1)
+    tick()
+    assert.equal(c.size, 0)
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+test('pending autopurge timers do not keep a dropped cache alive', async () => {
+  const bun = (globalThis as { Bun?: { gc: (sync: boolean) => void } }).Bun
+  const gc = bun ? () => bun.gc(true) : (setFlagsFromString('--expose-gc'), runInNewContext('gc'))
+  const refs = Array.from({ length: 10 }, () => {
+    const c = new LRUCache<number, object>({ max: 10, ttl: 3_600_000, ttlAutopurge: true })
+    c.set(1, {})
+    return new WeakRef(c)
+  })
+  for (let i = 0; i < 5; i++) {
+    gc()
+    await new Promise(r => setTimeout(r, 5))
+  }
+  assert.ok(refs.filter(r => r.deref()).length <= 2)
 })

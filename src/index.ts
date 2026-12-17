@@ -229,7 +229,7 @@ export namespace LRUCache {
     updateAgeOnHas?: boolean
     /** Return stale values (once, as they are deleted) instead of `undefined`. */
     allowStale?: boolean
-    /** Called as an entry leaves the cache, before it is fully removed. */
+    /** Called as an entry leaves the cache, before it is fully removed. Do not change the cache here: use `disposeAfter`. */
     dispose?: Disposer<K, V>
     /** Called after each entry is added or written. */
     onInsert?: Inserter<K, V>
@@ -292,6 +292,11 @@ export namespace LRUCache {
 type Status = LRUCache.Status<any, any, any>
 type Timer = ReturnType<typeof setTimeout>
 
+// Clears the pending autopurge timers of a cache that was garbage collected.
+const orphans = new FinalizationRegistry<(Timer | undefined)[]>(timers => {
+  for (const t of timers) if (t) clearTimeout(t)
+})
+
 /**
  * Entries live in slots: parallel arrays indexed by a slot number, with a
  * doubly linked list (`#prev`/`#next`) from least (`#head`) to most (`#tail`)
@@ -343,10 +348,16 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   #exp?: Float64Array
   #ttls?: Float64Array
   #timers?: (Timer | undefined)[]
+  // what autopurge timers hold, so they do not keep a dropped cache alive
+  #self?: WeakRef<LRUCache<any, any, any>>
   #now = 0
   // disposeAfter queue: flat [value, key, reason] triples, read from #dq
   #disposed?: unknown[]
   #dq = 0
+  // dispose, onInsert or disposeAfter is set
+  #hooks = false
+  // first error thrown by a callback, rethrown once the operation is done
+  #err?: [unknown]
 
   constructor(options: LRUCache.Options<K, V, FC> | LRUCache<K, V, FC>) {
     const {
@@ -412,6 +423,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
       this.#disposeAfter = disposeAfter
       this.#disposed = []
     }
+    this.#hooks = !!(this.#dispose || this.#onInsert || this.#disposeAfter)
     this.#cap = max ? Math.min(max, 16) : 16
     this.#next = new Uint32Array(this.#cap)
     this.#prev = new Uint32Array(this.#cap)
@@ -637,7 +649,11 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   #initTTL() {
     this.#ttls = new Float64Array(this.#cap)
     this.#exp = new Float64Array(this.#cap).fill(Infinity)
-    if (this.ttlAutopurge) this.#timers = []
+    if (this.ttlAutopurge) {
+      this.#timers = []
+      this.#self = new WeakRef(this)
+      orphans.register(this, this.#timers)
+    }
   }
 
   // Current time, read at most once per ttlResolution ms.
@@ -660,7 +676,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     const now = this.#perf.now()
     this.#ttls![i] = ttl
     this.#exp![i] = ttl ? (start ?? now) + ttl : Infinity
-    if (this.#timers) this.#arm(i, ttl && this.#exp![i]! - now)
+    if (this.#timers) this.#arm(i, ttl ? this.#exp![i]! - now : NaN)
   }
 
   // Age is reset lazily for autopurge: an early timer re-arms itself.
@@ -669,11 +685,22 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     if (t) this.#exp![i] = this.#perf.now() + t
   }
 
+  // Purge ms after now, when stale: 1ms after expiry. NaN: no timer.
+  // Delays above 2^31-1 would fire at once, so cap them.
   #arm(i: number, ms: number) {
     const t = this.#timers!
     if (t[i]) clearTimeout(t[i])
-    // delays above 2^31-1 would fire at once, so cap them and re-arm
-    t[i] = ms ? unref(setTimeout(() => this.#purge(i), Math.min(Math.max(ms, 0) + 1, 0x7fffffff))) : undefined
+    t[i] = Number.isNaN(ms)
+      ? undefined
+      : unref(setTimeout(LRUCache.#purger(this.#self!, i), Math.min(Math.max(ms, 0) + 1, 0x7fffffff)))
+  }
+
+  // static, so the timer closes over the WeakRef and not over the cache
+  static #purger(self: WeakRef<LRUCache<any, any, any>>, i: number) {
+    return () => {
+      const c = self.deref()
+      if (c) c.#purge(i)
+    }
   }
 
   #clearTimer(i: number) {
@@ -687,7 +714,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   #purge(i: number) {
     this.#timers![i] = undefined
     if (this.#isStale(i)) this.#delete(this.#keys[i]!, 'expire')
-    else this.#arm(i, this.#exp![i]! - this.#clock() || 1)
+    else this.#arm(i, this.#exp![i]! - this.#clock())
   }
 
   #statusTTL(s: Status, i: number) {
@@ -717,12 +744,31 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
       v.ac.abort(new Error(reason === 'evict' ? 'evicted' : 'deleted'))
       v = v.stale
     }
-    if (v !== undefined) this.#disposeOf(v, k, reason)
+    if (v !== undefined && this.#hooks) this.#disposeOf(v, k, reason)
   }
 
   #disposeOf(v: V, k: K, reason: LRUCache.DisposeReason) {
-    this.#dispose?.(v, k, reason)
+    if (this.#dispose) this.#call(this.#dispose, v, k, reason)
     this.#disposed?.push(v, k, reason)
+  }
+
+  // A callback that throws must not leave the cache half-updated: finish the operation, then rethrow.
+  #call<R>(fn: (v: V, k: K, r: R) => void, v: V, k: K, r: R) {
+    try {
+      fn(v, k, r)
+    } catch (e) {
+      this.#err ??= [e]
+    }
+  }
+
+  // End of an operation: run disposeAfter, then rethrow a callback error.
+  #done() {
+    if (this.#disposed?.length) this.#flush()
+    const e = this.#err
+    if (e) {
+      this.#err = undefined
+      throw e[0]
+    }
   }
 
   #flush() {
@@ -730,7 +776,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     while (this.#dq < d.length) {
       const i = this.#dq
       this.#dq += 3
-      this.#disposeAfter!(d[i] as V, d[i + 1] as K, d[i + 2] as LRUCache.DisposeReason)
+      this.#call(this.#disposeAfter!, d[i] as V, d[i + 1] as K, d[i + 2] as LRUCache.DisposeReason)
     }
     d.length = this.#dq = 0
   }
@@ -783,7 +829,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
         this.#free.push(i)
       }
     }
-    if (this.#disposed?.length) this.#flush()
+    if (this.#hooks) this.#done()
     return i !== undefined
   }
 
@@ -795,7 +841,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   #clear(reason: LRUCache.DisposeReason) {
     this.#moves++
     if (this.#dispose || this.#disposed || this.#fetchMethod) {
-      for (let n = this.#walk(true, true), i: number; (i = n()) !== -1; ) this.#drop(i, this.#keys[i]!, reason)
+      for (let n = this.#walk(true, true, false), i: number; (i = n()) !== -1; ) this.#drop(i, this.#keys[i]!, reason)
     }
     this.#map.clear()
     this.#keys.length = this.#vals.length = 0
@@ -806,7 +852,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     this.#sizes?.fill(0)
     this.#head = this.#tail = this.#size = this.#calculatedSize = 0
     this.#free.length = 0
-    if (this.#disposed?.length) this.#flush()
+    if (this.#hooks) this.#done()
   }
 
   /** Evict the least recently used entry and return its value. */
@@ -818,7 +864,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
         if (v !== undefined) return v
       }
     } finally {
-      if (this.#disposed?.length) this.#flush()
+      if (this.#hooks) this.#done()
     }
   }
 
@@ -952,6 +998,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     }
     let i = this.#size === 0 ? undefined : this.#map.get(k)
     let noUpdateTTL = false
+    let ins: LRUCache.InsertReason | undefined
     if (i === undefined) {
       i = this.#alloc()
       this.#keys[i] = k
@@ -963,7 +1010,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
       this.#size++
       this.#addSize(i, size, s)
       if (s) s.set = 'add'
-      if (!isBF) this.#onInsert?.(v, k, 'add')
+      if (!isBF) ins = 'add'
     } else {
       noUpdateTTL = opt(o.noUpdateTTL, this.noUpdateTTL)
       this.#moveToTail(i)
@@ -974,26 +1021,25 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
           if (old !== bf) old.ac.abort(new Error('replaced'))
           ov = old.stale
         }
-        if (ov !== undefined && ov !== v && !opt(o.noDisposeOnSet, this.noDisposeOnSet)) {
+        if (ov !== undefined && ov !== v && this.#hooks && !opt(o.noDisposeOnSet, this.noDisposeOnSet)) {
           this.#disposeOf(ov, k, 'set')
         }
         this.#removeSize(i)
         this.#addSize(i, size, s)
         this.#vals[i] = v
         if (!isBF) {
-          const r = ov === undefined ? 'add' : v !== ov ? 'replace' : 'update'
+          ins = ov === undefined ? 'add' : v !== ov ? 'replace' : 'update'
           if (s) {
-            s.set = r
+            s.set = ins
             if (ov !== undefined) s.oldValue = ov
           }
-          this.#onInsert?.(v, k, r)
         }
       } else if (!isBF) {
         // same value, but it may be mutated, so recalculate its size
         this.#removeSize(i)
         this.#addSize(i, size, s)
-        if (s) s.set = 'update'
-        this.#onInsert?.(v, k, 'update')
+        ins = 'update'
+        if (s) s.set = ins
       }
     }
     const ttl = opt(o.ttl, this.ttl)
@@ -1002,7 +1048,8 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
       if (!noUpdateTTL) this.#setTTL(i, ttl, o.start)
       if (s) this.#statusTTL(s, i)
     }
-    if (this.#disposed?.length) this.#flush()
+    if (this.#onInsert && ins) this.#call(this.#onInsert, v as V, k, ins)
+    if (this.#hooks) this.#done()
     return this
   }
 
@@ -1146,8 +1193,11 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     bf.p = new Promise(run).then(settle, reject)
     ready = true
     if (i === undefined) {
-      this.#set(k, bf, { ...options, status: undefined })
-      i = this.#map.get(k)
+      try {
+        this.#set(k, bf, { ...options, status: undefined })
+      } finally {
+        i = this.#map.get(k)
+      }
     } else this.#vals[i] = bf
     return bf
   }

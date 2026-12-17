@@ -320,3 +320,55 @@ test('info, dump and load', () => {
   assert.equal(other.getRemainingTTL('b'), Infinity)
   assert.equal(other.calculatedSize, 9)
 })
+
+test('a throwing callback still completes the operation, then rethrows', () => {
+  let fail = false
+  const disposed: number[] = []
+  const c = new LRUCache<number, number>({
+    max: 3,
+    maxSize: 30,
+    sizeCalculation: v => v,
+    dispose: v => {
+      disposed.push(v)
+      if (fail) throw new Error('dispose')
+    },
+  })
+  c.set(1, 1).set(2, 2).set(3, 3)
+  fail = true
+  assert.throws(() => c.set(4, 4), /dispose/)
+  assert.deepEqual(keys(c), [4, 3, 2])
+  assert.equal(c.calculatedSize, 9)
+  assert.throws(() => c.delete(2), /dispose/)
+  assert.equal(c.has(2), false)
+  assert.equal(c.calculatedSize, 7)
+  // every entry is still disposed
+  assert.throws(() => c.clear(), /dispose/)
+  assert.equal(c.size, 0)
+  assert.equal(c.calculatedSize, 0)
+  assert.deepEqual(disposed, [1, 2, 3, 4])
+
+  const perf = clock()
+  const ins = new LRUCache<string, number>({
+    max: 2,
+    ttl: 10,
+    ttlResolution: 0,
+    perf,
+    onInsert: () => {
+      throw new Error('insert')
+    },
+  })
+  assert.throws(() => ins.set('a', 1), /insert/)
+  assert.equal(ins.getRemainingTTL('a'), 10)
+
+  const after: number[] = []
+  const queue = new LRUCache<number, number>({
+    max: 3,
+    disposeAfter: v => {
+      after.push(v)
+      throw new Error('after ' + v)
+    },
+  })
+  queue.set(1, 1).set(2, 2)
+  assert.throws(() => queue.clear(), /after 1/)
+  assert.deepEqual(after, [1, 2])
+})

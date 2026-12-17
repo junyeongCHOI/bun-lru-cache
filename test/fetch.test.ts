@@ -190,6 +190,35 @@ test('aborting a fetch', async () => {
   assert.equal(late.get('a'), 7)
 })
 
+test('a refresh that fails after an abort keeps the stale value only if allowed', async () => {
+  for (const [o, kept] of [
+    [{}, false],
+    [{ allowStaleOnFetchRejection: true }, true],
+    [{ noDeleteOnFetchRejection: true }, true],
+  ] as const) {
+    const perf = { t: 1000, now: () => perf.t }
+    let reject!: (e: Error) => void
+    const c = new LRUCache<string, number>({
+      max: 10,
+      ttl: 10,
+      ttlResolution: 0,
+      perf,
+      allowStaleOnFetchAbort: true,
+      fetchMethod: () => new Promise<number>((_, rej) => (reject = rej)),
+      ...o,
+    })
+    c.set('a', 1)
+    perf.t += 11
+    const ac = new AbortController()
+    const p = c.fetch('a', { signal: ac.signal })
+    ac.abort()
+    assert.equal(await p, 1)
+    reject(new Error('late'))
+    await later()
+    assert.equal(c.peek('a', { allowStale: true }), kept ? 1 : undefined, JSON.stringify(o))
+  }
+})
+
 test('evicting, deleting or replacing a pending fetch aborts it', async () => {
   const reasons: string[] = []
   const c = new LRUCache<number, number>({
@@ -236,6 +265,20 @@ test('staleFetchTimeout serves the stale value, then updates', async () => {
   assert.equal(s.fetchTimedOut, true)
   await later(80)
   assert.equal(c.get('a'), 2)
+})
+
+test('a dispose error while fetching a missing key does not lose the fetch', async () => {
+  const c = new LRUCache<string, number>({
+    max: 1,
+    dispose: () => {
+      throw new Error('dispose')
+    },
+    fetchMethod: async () => (await later(), 2),
+  })
+  c.set('a', 1)
+  await assert.rejects(c.fetch('b'), /dispose/)
+  await later(5)
+  assert.equal(c.get('b'), 2)
 })
 
 test('memo computes once, and again on forceRefresh', () => {
