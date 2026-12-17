@@ -6,12 +6,13 @@ keeps working after you change the import.
 
 English | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-- On Bun a `get` hit is 1.7 to 2.1 times as fast as in lru-cache, and on Node up to 1.2 times as
-  fast. Two `set` cases on Node are about 6% slower; the benchmarks list every case.
-- An empty cache allocates no per-entry storage. `new LRUCache({ max: 100_000 })` takes 60 ns on
+- On Bun a `get` hit is 1.7 to 2.1 times as fast as in lru-cache, and a `set` 1.1 to 1.7 times. On
+  Node, `get` is up to 1.1 times as fast and `set` up to 1.4 times. Two cases are slower by 0.4 ns
+  or less: a `get` hit with string keys on Node, and a `get` miss on Bun.
+- An empty cache allocates no per-entry storage. `new LRUCache({ max: 100_000 })` takes 62 ns on
   Node, where lru-cache takes 3.3 ms. An empty cache with `max: 1_000_000` holds almost no memory,
   where lru-cache holds 26.7 MB.
-- One source file of about 1,400 lines, types included.
+- One source file of about 1,500 lines, types included.
 - Tested side by side with lru-cache on random operations, and unit tests cover every line.
 
 ## Install
@@ -129,6 +130,11 @@ A `Map` gives the slot number of each key. Slot `i` of every array below belongs
   and one compare. The clock is read at most once per `ttlResolution` (1 ms by default).
 - `get()` without options takes a short path that the JIT can inline: one map lookup, one expiry
   compare, one relink. Status reports, stale values and pending fetches are handled elsewhere.
+  `set()` without options takes a similar path when the cache uses no sizes, callbacks or
+  `fetchMethod`. A `fetch()` or `memo()` hit returns before the remaining options are read.
+- Steps for optional features (sizes, timers, callbacks, pending fetches) run only after a flag
+  check. V8 limits how much code it inlines into one function, and a call that does nothing still
+  counts against that limit, which can leave the relink itself out of line.
 - A pending `fetch()` sits in the value slot as one small object holding the promise, its
   `AbortController` and the stale value. Iterators, `peek()` and `has()` skip it.
 - Iterators walk the linked list in place. They track visited entries only if the cache is
@@ -151,18 +157,18 @@ scenario. Values are the mean time per operation, the lower of two or more runs;
 
 | Operation | Node: lru-cache | Node: this | Bun: lru-cache | Bun: this |
 | --- | ---: | ---: | ---: | ---: |
-| `get` hit | 19.1 ns | 15.7 ns | 11.0 ns | 6.1 ns |
-| `get` hit, string keys | 22.4 ns | 21.7 ns | 17.8 ns | 10.3 ns |
-| `get` miss | 5.2 ns | 4.4 ns | 1.1 ns | 1.2 ns |
-| `set`, evicting | 58.8 ns | 51.3 ns | 35.9 ns | 25.9 ns |
-| `set`, existing key | 25.6 ns | 27.2 ns | 16.1 ns | 13.6 ns |
-| 80% `get`, 20% `set` | 18.4 ns | 18.8 ns | 11.1 ns | 8.5 ns |
-| `delete` then `set` | 76.3 ns | 70.2 ns | 54.9 ns | 52.8 ns |
-| `get` hit, with `ttl` | 20.1 ns | 18.3 ns | 14.1 ns | 6.7 ns |
-| `set` evicting, with `ttl` | 60.0 ns | 63.9 ns | 45.3 ns | 38.7 ns |
-| `set` evicting, with `maxSize` | 58.1 ns | 55.9 ns | 36.9 ns | 28.4 ns |
-| `keys()` over all entries | 374 µs | 181 µs | 162 µs | 93 µs |
-| `new LRUCache({ max: 100_000 })` | 3.30 ms | 60 ns | 226 µs | 37 ns |
+| `get` hit | 17.9 ns | 16.2 ns | 10.8 ns | 6.0 ns |
+| `get` hit, string keys | 21.2 ns | 21.6 ns | 17.6 ns | 10.2 ns |
+| `get` miss | 5.0 ns | 4.4 ns | 1.1 ns | 1.2 ns |
+| `set`, evicting | 56.2 ns | 47.5 ns | 36.0 ns | 26.4 ns |
+| `set`, existing key | 25.5 ns | 17.8 ns | 15.3 ns | 9.0 ns |
+| 80% `get`, 20% `set` | 18.4 ns | 15.1 ns | 11.1 ns | 7.8 ns |
+| `delete` then `set` | 76.4 ns | 67.5 ns | 54.1 ns | 49.3 ns |
+| `get` hit, with `ttl` | 19.5 ns | 17.2 ns | 14.3 ns | 6.7 ns |
+| `set` evicting, with `ttl` | 60.4 ns | 55.3 ns | 44.7 ns | 40.5 ns |
+| `set` evicting, with `maxSize` | 54.6 ns | 53.2 ns | 36.4 ns | 28.5 ns |
+| `keys()` over all entries | 371 µs | 165 µs | 163 µs | 84 µs |
+| `new LRUCache({ max: 100_000 })` | 3.29 ms | 62 ns | 235 µs | 36 ns |
 
 Differences of a few percent are within run-to-run noise.
 

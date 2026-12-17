@@ -356,6 +356,8 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   #dq = 0
   // dispose, onInsert or disposeAfter is set
   #hooks = false
+  // no sizes, callbacks or fetchMethod: set() without options takes the short path
+  #plain = false
   // first error thrown by a callback, rethrown once the operation is done
   #err?: [unknown]
 
@@ -458,6 +460,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
       this.#initTTL()
     }
 
+    this.#plain = !this.#sizes && !this.#hooks && !fetchMethod
     if (max === 0 && this.ttl === 0 && maxSize === 0) {
       throw new TypeError('At least one of max, maxSize, or ttl is required')
     }
@@ -625,10 +628,9 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     return size
   }
 
+  // Callers check #sizes first.
   #addSize(i: number, size: number, s?: Status) {
-    const z = this.#sizes
-    if (!z) return
-    z[i] = size
+    this.#sizes![i] = size
     if (this.#maxSize) while (this.#calculatedSize > this.#maxSize - size) this.#evict(true)
     this.#calculatedSize += size
     if (s) {
@@ -638,11 +640,9 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   }
 
   #removeSize(i: number) {
-    const z = this.#sizes
-    if (z) {
-      this.#calculatedSize -= z[i]!
-      z[i] = 0
-    }
+    const z = this.#sizes!
+    this.#calculatedSize -= z[i]!
+    z[i] = 0
   }
 
   // ---- ttl ----
@@ -704,9 +704,10 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     }
   }
 
+  // Callers check #timers first.
   #clearTimer(i: number) {
-    const t = this.#timers
-    if (t?.[i]) {
+    const t = this.#timers!
+    if (t[i]) {
       clearTimeout(t[i])
       t[i] = undefined
     }
@@ -786,9 +787,11 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     const h = this.#head
     const k = this.#keys[h]!
     this.#moves++
-    this.#drop(h, k, 'evict')
-    this.#removeSize(h)
-    this.#clearTimer(h)
+    // Steps for optional features check a flag first, here and in #delete and #set. V8 inlines
+    // only so much code into one function, and calls that would do nothing count against it.
+    if (this.#hooks || this.#fetchMethod) this.#drop(h, k, 'evict')
+    if (this.#sizes) this.#removeSize(h)
+    if (this.#timers) this.#clearTimer(h)
     if (free) {
       this.#keys[h] = this.#vals[h] = undefined
       this.#free.push(h)
@@ -808,30 +811,29 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   }
 
   #delete(k: K, reason: LRUCache.DisposeReason): boolean {
-    const i = this.#size === 0 ? undefined : this.#map.get(k)
-    if (i !== undefined) {
-      this.#clearTimer(i)
-      this.#moves++
-      if (this.#size === 1) this.#clear(reason)
+    const i = this.#map.get(k)
+    if (i === undefined) return false
+    if (this.#timers) this.#clearTimer(i)
+    this.#moves++
+    if (this.#size === 1) this.#clear(reason)
+    else {
+      if (this.#sizes) this.#removeSize(i)
+      if (this.#hooks || this.#fetchMethod) this.#drop(i, k, reason)
+      this.#map.delete(k)
+      this.#keys[i] = this.#vals[i] = undefined
+      if (i === this.#tail) this.#tail = this.#prev[i]!
+      else if (i === this.#head) this.#head = this.#next[i]!
       else {
-        this.#removeSize(i)
-        this.#drop(i, k, reason)
-        this.#map.delete(k)
-        this.#keys[i] = this.#vals[i] = undefined
-        if (i === this.#tail) this.#tail = this.#prev[i]!
-        else if (i === this.#head) this.#head = this.#next[i]!
-        else {
-          const p = this.#prev[i]!
-          const n = this.#next[i]!
-          this.#next[p] = n
-          this.#prev[n] = p
-        }
-        this.#size--
-        this.#free.push(i)
+        const p = this.#prev[i]!
+        const n = this.#next[i]!
+        this.#next[p] = n
+        this.#prev[n] = p
       }
+      this.#size--
+      this.#free.push(i)
     }
     if (this.#hooks) this.#done()
-    return i !== undefined
+    return true
   }
 
   /** Delete every entry. */
@@ -945,8 +947,11 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
       if (s) s.has = 'miss'
       return false
     }
-    const v = this.#vals[i]
-    if (v instanceof BF && v.stale === undefined) return false
+    // only a cache with a fetchMethod holds pending fetches
+    if (this.#fetchMethod) {
+      const v = this.#vals[i]
+      if (v instanceof BF && v.stale === undefined) return false
+    }
     const stale = this.#isStale(i)
     if (!stale && opt(o.updateAgeOnHas, this.updateAgeOnHas)) this.#updateAge(i)
     if (s) {
@@ -976,10 +981,39 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
 
   /** Add or replace an entry. Setting `undefined` deletes the key. */
   set(k: K, v: V | undefined, o: LRUCache.SetOptions<K, V, FC> = EMPTY): this {
-    return this.#set(k, v, o)
+    return o === EMPTY && this.#plain && v !== undefined ? this.#setPlain(k, v) : this.#set(k, v, o)
   }
 
-  // bf: the fetch storing its own result, which must not be aborted as replaced
+  // set() without options, on a cache with no sizes, callbacks or fetchMethod
+  #setPlain(k: K, v: V): this {
+    let i = this.#map.get(k)
+    const add = i === undefined
+    if (i === undefined) i = this.#add(k, v)
+    else {
+      this.#moveToTail(i)
+      this.#vals[i] = v
+    }
+    const ttl = this.ttl
+    if (ttl !== 0 && !this.#ttls) this.#initTTL()
+    if (this.#ttls && (add || !this.noUpdateTTL)) this.#setTTL(i, ttl)
+    return this
+  }
+
+  // A new entry, most recently used.
+  #add(k: K, v: V | BF<V>): number {
+    const i = this.#alloc()
+    this.#keys[i] = k
+    this.#vals[i] = v
+    this.#map.set(k, i)
+    this.#next[this.#tail] = i
+    this.#prev[i] = this.#tail
+    this.#tail = i
+    this.#size++
+    return i
+  }
+
+  // bf: the pending fetch this call is for. v === bf stores it; any other v is its result,
+  // and bf is then not aborted as replaced.
   #set(k: K, v: V | BF<V> | undefined, o: LRUCache.SetOptions<K, V, FC>, bf?: BF<V>): this {
     const s = o.status
     if (v === undefined) {
@@ -987,9 +1021,10 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
       this.#delete(k, 'delete')
       return this
     }
-    const isBF = v instanceof BF
-    if (s && !isBF) s.value = v
-    const size = this.#requireSize(k, v, o.size || 0, opt(o.sizeCalculation, this.sizeCalculation))
+    const isBF = v === bf
+    if (s && !isBF) s.value = v as V
+    const calc = opt(o.sizeCalculation, this.sizeCalculation)
+    const size = this.#sizes || o.size || calc ? this.#requireSize(k, v, o.size || 0, calc) : 0
     if (this.maxEntrySize && size > this.maxEntrySize) {
       this.#delete(k, 'set')
       if (s) {
@@ -998,19 +1033,12 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
       }
       return this
     }
-    let i = this.#size === 0 ? undefined : this.#map.get(k)
+    let i = this.#map.get(k)
     let noUpdateTTL = false
     let ins: LRUCache.InsertReason | undefined
     if (i === undefined) {
-      i = this.#alloc()
-      this.#keys[i] = k
-      this.#vals[i] = v
-      this.#map.set(k, i)
-      this.#next[this.#tail] = i
-      this.#prev[i] = this.#tail
-      this.#tail = i
-      this.#size++
-      this.#addSize(i, size, s)
+      i = this.#add(k, v)
+      if (this.#sizes) this.#addSize(i, size, s)
       if (s) s.set = 'add'
       if (!isBF) ins = 'add'
     } else {
@@ -1026,8 +1054,10 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
         if (ov !== undefined && ov !== v && this.#hooks && !opt(o.noDisposeOnSet, this.noDisposeOnSet)) {
           this.#disposeOf(ov, k, 'set')
         }
-        this.#removeSize(i)
-        this.#addSize(i, size, s)
+        if (this.#sizes) {
+          this.#removeSize(i)
+          this.#addSize(i, size, s)
+        }
         this.#vals[i] = v
         if (!isBF) {
           ins = ov === undefined ? 'add' : v !== ov ? 'replace' : 'update'
@@ -1038,8 +1068,10 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
         }
       } else if (!isBF) {
         // same value, but it may be mutated, so recalculate its size
-        this.#removeSize(i)
-        this.#addSize(i, size, s)
+        if (this.#sizes) {
+          this.#removeSize(i)
+          this.#addSize(i, size, s)
+        }
         ins = 'update'
         if (s) s.set = ins
       }
@@ -1196,7 +1228,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     ready = true
     if (i === undefined) {
       try {
-        this.#set(k, bf, { ...options, status: undefined })
+        this.#set(k, bf, { ...options, status: undefined }, bf)
       } finally {
         i = this.#map.get(k)
       }
@@ -1224,7 +1256,22 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
         ? LRUCache.FetchOptionsNoContext<K, V, FC>
         : never,
   ): Promise<undefined | V>
-  async fetch(k: K, fetchOptions: LRUCache.FetchOptions<K, V, FC> = {}): Promise<undefined | V> {
+  async fetch(k: K, fetchOptions: LRUCache.FetchOptions<K, V, FC> = EMPTY): Promise<undefined | V> {
+    const { status, forceRefresh } = fetchOptions
+    if (status && forceRefresh) status.forceRefresh = true
+    if (!this.#fetchMethod) {
+      if (status) status.fetch = 'get'
+      return this.get(k, fetchOptions)
+    }
+    const i = this.#map.get(k)
+    // a fresh hit needs none of the options below
+    if (i !== undefined && !forceRefresh && !(this.#vals[i] instanceof BF) && !this.#isStale(i)) {
+      if (status) status.fetch = 'hit'
+      this.#moveToTail(i)
+      if (opt(fetchOptions.updateAgeOnGet, this.updateAgeOnGet)) this.#updateAge(i)
+      if (status) this.#statusTTL(status, i)
+      return this.#vals[i] as V
+    }
     const {
       allowStale = this.allowStale,
       updateAgeOnGet = this.updateAgeOnGet,
@@ -1240,15 +1287,8 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
       allowStaleOnFetchAbort = this.allowStaleOnFetchAbort,
       staleFetchTimeout = this.staleFetchTimeout,
       context,
-      forceRefresh = false,
       signal,
-      status,
     } = fetchOptions
-    if (status && forceRefresh) status.forceRefresh = true
-    if (!this.#fetchMethod) {
-      if (status) status.fetch = 'get'
-      return this.get(k, { allowStale, updateAgeOnGet, noDeleteOnStaleGet, status })
-    }
     // fresh object: fetchMethod may change it to alter the set()
     const options = {
       allowStale,
@@ -1267,7 +1307,6 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
       status,
       signal,
     }
-    const i = this.#map.get(k)
     if (i === undefined) {
       if (status) status.fetch = 'miss'
       const p = this.#backgroundFetch(k, i, options, context as FC)
@@ -1286,13 +1325,6 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
       return v.p
     }
     const isStale = this.#isStale(i)
-    if (!forceRefresh && !isStale) {
-      if (status) status.fetch = 'hit'
-      this.#moveToTail(i)
-      if (updateAgeOnGet) this.#updateAge(i)
-      if (status) this.#statusTTL(status, i)
-      return v
-    }
     const p = this.#backgroundFetch(k, i, options, context as FC)
     const staleVal = allowStale && p.stale !== undefined
     if (status) {
@@ -1347,12 +1379,14 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   memo(k: K, memoOptions: LRUCache.MemoOptions<K, V, FC> = EMPTY): V {
     const memoMethod = this.#memoMethod
     if (!memoMethod) throw new Error('no memoMethod provided to constructor')
-    const { context, status, forceRefresh, ...options } = memoOptions
+    const { status, forceRefresh } = memoOptions
     if (status && forceRefresh) status.forceRefresh = true
-    const v = this.get(k, options)
+    // get() must not see status; without one, the options can go as they are
+    const v = this.get(k, status ? { ...memoOptions, status: undefined } : memoOptions)
     const refresh = forceRefresh || v === undefined
     if (status) status.memo = refresh ? 'miss' : 'hit'
     if (!refresh) return v
+    const { context, status: _s, forceRefresh: _f, ...options } = memoOptions
     const vv = memoMethod(k, v, { options, context } as LRUCache.MemoizerOptions<K, V, FC>)
     this.#set(k, vv, options)
     return vv

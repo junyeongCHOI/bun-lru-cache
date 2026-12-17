@@ -81,6 +81,12 @@ test('per-entry ttl, noUpdateTTL and getRemainingTTL', () => {
   perf.t += 11
   assert.equal(plain.get('b'), undefined)
   assert.equal(plain.get('a'), 1)
+
+  // ttl is a plain property: a value assigned later applies to later sets
+  const late = new LRUCache<string, number>({ max: 2, ttlResolution: 0, perf })
+  late.ttl = 10
+  late.set('a', 1)
+  assert.equal(late.getRemainingTTL('a'), 10)
 })
 
 test('TTLs survive storage growth', () => {
@@ -167,6 +173,15 @@ test('ttlAutopurge deletes entries when they expire', () => {
     assert.equal(c.get('f'), 8)
     assert.equal(mock.timers.runAll(), undefined)
     assert.equal(c.size, 1)
+
+    // pop and eviction cancel the timer of the entry they remove
+    const one = setup({ max: 1, ttlAutopurge: true }).c
+    one.set('x', 1)
+    const cleared = mock.method(globalThis, 'clearTimeout')
+    one.pop()
+    one.set('y', 2).set('z', 3)
+    assert.equal(cleared.mock.callCount(), 2)
+    cleared.mock.restore()
   } finally {
     mock.timers.reset()
   }
