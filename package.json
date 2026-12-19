@@ -1,7 +1,7 @@
 {
   "name": "bun-lru-cache",
-  "version": "1.1.1",
-  "description": "Fast, memory-lean LRU cache for Bun and Node.js. A drop-in replacement for lru-cache v11, in TypeScript with zero dependencies.",
+  "version": "2.0.0",
+  "description": "Fast LRU cache for Bun and Node.js with exact LRU order, TTLs, size limits, dispose callbacks and loaders. TypeScript, zero dependencies.",
   "keywords": [
     "lru",
     "lru-cache",
