@@ -448,7 +448,10 @@ export class LRUCache<K extends {}, V extends {}> {
     return this.#exp === undefined || !this.#expired(i)
   }
 
-  /** Milliseconds left before the entry expires: `Infinity` if it has no TTL, `0` if missing or expired. */
+  /**
+   * Milliseconds left before the entry expires: `Infinity` if it has no TTL, `0` if it is missing
+   * or expired.
+   */
   ttlOf(k: K): number {
     const i = this.#map.get(k)
     if (i === undefined) return 0
@@ -527,7 +530,10 @@ export class LRUCache<K extends {}, V extends {}> {
     }
   }
 
-  /** Delete an entry, and abort its pending `fetch()`. Returns `true` if the key was in the cache, even expired. */
+  /**
+   * Delete an entry, and abort its pending `fetch()`. Returns `true` if the key was in the cache,
+   * even expired.
+   */
   delete(k: K): boolean {
     if (this.#loads) this.#cancel(k)
     const i = this.#map.get(k)

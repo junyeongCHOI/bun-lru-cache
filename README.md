@@ -11,19 +11,19 @@ English | [한국어](docs/README.ko.md) | [日本語](docs/README.ja.md) | [简
 > [lru-cache](https://github.com/isaacs/node-lru-cache) v11 API as a drop-in replacement:
 > `npm install bun-lru-cache@1`.
 
-- On Bun a `get` hit is 2.3 to 3.2 times as fast as in lru-cache, and a `set` 1.3 to 1.9 times. On
-  Node, a `get` hit is 1.1 to 1.5 times as fast and a `set` 1.1 to 1.6 times. The one slower case is a `get`
+- On Bun a `get` hit is 2.3 to 3.2 times as fast as in lru-cache, and a `set` 1.1 to 1.9 times. On
+  Node, a `get` hit is 1.1 to 1.5 times as fast and a `set` up to 1.6 times. The one slower case is a `get`
   miss on Bun, by 0.2 ns.
 - Large caches stay fast. Past 65,536 entries, hits are applied in batches, and the order stays
   exact. With 1,000,000 entries a `get` hit is 1.5 times as fast as in lru-cache on Node and 2.3
   times on Bun. Against version 1 at that size, a mix of hits and misses runs 1.5 times as fast on Node and 1.7
   times on Bun.
-- With `autopurge`, entries that expire close together share one timer. A `set` is 2.2 to 7.8
+- With `autopurge`, entries that expire close together share one timer. A `set` is 2 to 3.5
   times as fast as in lru-cache, and 100,000 entries take 8.9 MB on Node, where lru-cache takes
   33.0 MB.
 - An empty cache allocates no per-entry storage. `new LRUCache({ max: 100_000 })` takes 61 ns on
   Node, where lru-cache takes 3.3 ms.
-- One source file of 620 lines, types included.
+- One source file of 665 lines, types included.
 - Tested against a reference LRU on random operations, and unit tests cover every line.
 
 ## Install
@@ -104,6 +104,7 @@ const files = new LRUCache<string, Buffer>({
 - The types exclude `undefined` and `null` keys and values. Setting `undefined` deletes the key.
 - `dispose` runs once the operation that removed the entry is done, so it may read or change the
   cache. If it throws, the other `dispose` calls still run, and then the first error is rethrown.
+  During an autopurge no caller can catch it, so it is an uncaught exception, as in lru-cache.
 - A `set()`, `delete()` or `clear()` while a `fetch()` loads that key aborts the load's signal. The
   load's result is still returned to its callers but not cached. Rejections reach every caller and
   cache nothing.
@@ -184,12 +185,12 @@ noise.
 | `set`, existing key | 26.4 ns | 16.8 ns | 16.4 ns | 8.6 ns |
 | `get`, `set` on a miss (80% hits) | 33.2 ns | 29.8 ns | 21.6 ns | 17.3 ns |
 | `delete` then `set` | 78.9 ns | 61.5 ns | 53.5 ns | 40.6 ns |
-| `get` hit, with `ttl` | 24.3 ns | 19.0 ns | 14.3 ns | 6.2 ns |
-| `set` evicting, with `ttl` | 60.4 ns | 53.4 ns | 44.8 ns | 28.4 ns |
-| `set` evicting, with `autopurge` | 124.6 ns | 57.9 ns | 118.8 ns | 32.1 ns |
-| `set`, existing key, with `autopurge` | 112.5 ns | 29.3 ns | 124.6 ns | 16.1 ns |
+| `get` hit, with `ttl` | 24.3 ns | 17.5 ns | 14.3 ns | 6.1 ns |
+| `set` evicting, with `ttl` | 60.4 ns | 59.5 ns | 44.8 ns | 40.5 ns |
+| `set` evicting, with `autopurge` | 124.6 ns | 63.2 ns | 118.8 ns | 47.1 ns |
+| `set`, existing key, with `autopurge` | 112.5 ns | 36.5 ns | 124.0 ns | 35.3 ns |
 | `set` evicting, with `maxSize` | 60.4 ns | 53.9 ns | 36.9 ns | 28.2 ns |
-| `keys()` over all entries | 371 µs | 185 µs | 164 µs | 105 µs |
+| `keys()` over all entries | 370 µs | 118 µs | 164 µs | 62 µs |
 | `new LRUCache({ max: 100_000 })` | 3.30 ms | 61.2 ns | 242 µs | 41.5 ns |
 | `get` hit, 1,000,000 entries | 79.1 ns | 54.0 ns | 51.2 ns | 22.3 ns |
 | `get`, `set` on a miss, 1,000,000 entries | 57.1 ns | 40.5 ns | 46.6 ns | 19.7 ns |
@@ -225,7 +226,7 @@ npm test  # node --test, then bun test
 - Random operations run on the cache and on a reference LRU, a `Map` kept in recency order, and the
   results, sizes and order are compared. They run on caches below and above 65,536 entries, so
   both the direct and the batched paths are checked.
-- Unit tests cover 100% of the lines and 99.6% of the branches in `src/index.ts`.
+- Unit tests cover 100% of the lines and 99.2% of the branches in `src/index.ts`.
 - Every test runs on both Node and Bun.
 
 ## FAQ
@@ -233,7 +234,7 @@ npm test  # node --test, then bun test
 ### Should I use version 1 or 2?
 
 Version 1 if your code uses the lru-cache API and you want to keep it. Version 2 if you can adopt
-its API: it has the same core, is faster on large caches, and its source is 620 lines, where
+its API: it has the same core, is faster on large caches, and its source is 665 lines, where
 version 1 has 1,562.
 
 ### Is the order still exact when hits are batched?
