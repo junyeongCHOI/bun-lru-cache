@@ -13,9 +13,11 @@ const only = process.argv[2]
 const N = 10_000
 const OPS = 1 << 16
 let seed = 42
-const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff
+// Math.imul keeps the product exact; a plain * loses the low bits and repeats values
+const rnd = () => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x7fffffff
 const hot = Uint32Array.from({ length: OPS }, () => Math.floor(rnd() * N))
-const wide = Uint32Array.from({ length: OPS }, () => Math.floor(rnd() * N * 4))
+// 1.25 times as many keys as the cache holds: about 80% of lookups hit
+const wide = Uint32Array.from({ length: OPS }, () => Math.floor(rnd() * N * 1.25))
 const strs = Array.from({ length: N }, (_, i) => 'key:' + i)
 
 const filled = (C: any, o: object = {}, str = false) => {
@@ -51,13 +53,12 @@ const scenarios: Record<string, (C: any) => () => unknown> = {
     let j = 0
     return () => c.set(hot[j++ & (OPS - 1)], j)
   },
-  'mixed 80% get / 20% set': C => {
+  'get, set on a miss (80% hits)': C => {
     const c = filled(C)
     let j = 0
     return () => {
       const k = wide[j++ & (OPS - 1)]!
-      if ((j & 7) < 6 && c.get(k) !== undefined) return
-      c.set(k, k)
+      if (c.get(k) === undefined) c.set(k, k)
     }
   },
   'delete + set': C => {
@@ -79,6 +80,16 @@ const scenarios: Record<string, (C: any) => () => unknown> = {
     let j = N
     return () => c.set(j++, j)
   },
+  'ttlAutopurge: set (evicting)': C => {
+    const c = filled(C, { ttl: 60_000, ttlAutopurge: true })
+    let j = N
+    return () => c.set(j++, j)
+  },
+  'ttlAutopurge: set (update)': C => {
+    const c = filled(C, { ttl: 60_000, ttlAutopurge: true })
+    let j = 0
+    return () => c.set(hot[j++ & (OPS - 1)], j)
+  },
   'maxSize: set (evicting)': C => {
     const c = filled(C, { maxSize: N * 4, sizeCalculation: (v: number) => (v & 3) + 1 })
     let j = N
@@ -96,7 +107,7 @@ const scenarios: Record<string, (C: any) => () => unknown> = {
 }
 
 for (const [name, make] of Object.entries(scenarios)) {
-  if (only && !name.includes(only)) continue
+  if (only && name !== only) continue
   summary(() => group(name, () => impls.forEach(([label, C]) => bench(label, make(C)))))
 }
 await run()

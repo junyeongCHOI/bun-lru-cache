@@ -6,10 +6,13 @@ keeps working after you change the import.
 
 English | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-- On Bun a `get` hit is 1.7 to 2.1 times as fast as in lru-cache, and a `set` 1.1 to 1.7 times. On
-  Node, `get` is up to 1.1 times as fast and `set` up to 1.4 times. Two cases are slower by 0.4 ns
+- On Bun a `get` hit is 1.7 to 2.1 times as fast as in lru-cache, and a `set` 1.1 to 1.8 times. On
+  Node, `get` is up to 1.2 times as fast and `set` up to 1.3 times. Two cases are slower by 0.2 ns
   or less: a `get` hit with string keys on Node, and a `get` miss on Bun.
-- An empty cache allocates no per-entry storage. `new LRUCache({ max: 100_000 })` takes 62 ns on
+- With `ttlAutopurge`, entries that expire close together share one timer. A `set` is 2.1 to 2.8
+  times as fast as in lru-cache, and 100,000 entries take 9.6 MB on Node, where lru-cache takes
+  33.0 MB.
+- An empty cache allocates no per-entry storage. `new LRUCache({ max: 100_000 })` takes 63 ns on
   Node, where lru-cache takes 3.3 ms. An empty cache with `max: 1_000_000` holds almost no memory,
   where lru-cache holds 26.7 MB.
 - One source file of about 1,500 lines, types included.
@@ -103,6 +106,9 @@ Differences:
   inconsistent, with a wrong `calculatedSize` or disposed values still stored.
 - With `ttlAutopurge`, pending timers do not keep a dropped cache in memory. In lru-cache the cache
   and its entries stay until the last timer fires, up to `ttl` later.
+- With `ttlAutopurge`, an entry is deleted at most 1% of its TTL after it expires (1 ms for TTLs
+  under 100 ms, and never more than 1,024 ms). lru-cache deletes it about 1 ms after. Reads never
+  return an expired entry, but until it is deleted it counts toward `size` and `dispose` waits.
 - With `ttlAutopurge`, entries set with `start` or restored by `load()` are purged when they
   expire. lru-cache waits a full `ttl` from the time they were added.
 - An entry whose TTL starts at time `0` on the `perf` clock expires; lru-cache treats it as having
@@ -119,7 +125,7 @@ A `Map` gives the slot number of each key. Slot `i` of every array below belongs
 | `prev`, `next` | `Uint32Array` | neighbor slots in recency order | always |
 | `exp`, `ttls` | `Float64Array` | expiry time and TTL | when a TTL is first used |
 | `sizes` | `Float64Array` | entry size | with `maxSize` or `maxEntrySize` |
-| `timers` | `Array` | purge timer | with `ttlAutopurge` |
+| `due`, `pos` | `Float64Array`, `Uint32Array` | purge bucket, and place in its list | with `ttlAutopurge` |
 
 - `prev` and `next` form a doubly linked list from the least recently used entry (head) to the
   most recent (tail). Marking an entry as used rewrites a few integers and allocates nothing.
@@ -141,9 +147,15 @@ A `Map` gives the slot number of each key. Slot `i` of every array below belongs
   reordered during the loop.
 - Calls without an options object share one default object made with `Object.freeze`, and the
   `disposeAfter` queue is a single reused array, so neither allocates.
-- `ttlAutopurge` timers are unref'd, so they never keep the process running, and they reach the
-  cache through a `WeakRef`. Resetting an entry's age leaves its timer alone: a timer that fires
-  early sees the new expiry and re-arms.
+- With `ttlAutopurge`, entries that expire in the same span share a bucket: one timer and a list of
+  slots. A span is the largest power of two up to 1% of the TTL, from 1 ms to 1,024 ms. A 60-second
+  TTL uses 512 ms spans, and TTLs over 102 seconds use 1,024 ms spans. lru-cache keeps one timer
+  per entry and replaces it on every `set`.
+- A slot sits in at most one bucket. An expiry that moves earlier moves the slot to the earlier
+  bucket, and a bucket left empty clears its timer. Deleting an entry or pushing its expiry later
+  changes nothing: when the bucket runs, it skips the empty slot or lists the entry again.
+- Autopurge timers are unref'd, so they never keep the process running, and they reach the cache
+  through a `WeakRef`.
 
 A full cache uses 1 to 5% more memory than lru-cache, because the key and value arrays grow by
 appending instead of being preallocated. Preallocating very large arrays can push JavaScriptCore,
@@ -153,22 +165,24 @@ Bun's engine, into a slower array mode.
 
 Apple M5, Node 22.21.1, Bun 1.4.5, measured with [mitata](https://github.com/evanwashere/mitata).
 Each cache holds 10,000 entries, and each cell is a separate process running one library and one
-scenario. Values are the mean time per operation, the lower of two or more runs; lower is better.
+scenario. Values are the mean time per operation, the lowest of three runs; lower is better.
 
 | Operation | Node: lru-cache | Node: this | Bun: lru-cache | Bun: this |
 | --- | ---: | ---: | ---: | ---: |
-| `get` hit | 17.9 ns | 16.2 ns | 10.8 ns | 6.0 ns |
-| `get` hit, string keys | 21.2 ns | 21.6 ns | 17.6 ns | 10.2 ns |
-| `get` miss | 5.0 ns | 4.4 ns | 1.1 ns | 1.2 ns |
-| `set`, evicting | 56.2 ns | 47.5 ns | 36.0 ns | 26.4 ns |
-| `set`, existing key | 25.5 ns | 17.8 ns | 15.3 ns | 9.0 ns |
-| 80% `get`, 20% `set` | 18.4 ns | 15.1 ns | 11.1 ns | 7.8 ns |
-| `delete` then `set` | 76.4 ns | 67.5 ns | 54.1 ns | 49.3 ns |
-| `get` hit, with `ttl` | 19.5 ns | 17.2 ns | 14.3 ns | 6.7 ns |
-| `set` evicting, with `ttl` | 60.4 ns | 55.3 ns | 44.7 ns | 40.5 ns |
-| `set` evicting, with `maxSize` | 54.6 ns | 53.2 ns | 36.4 ns | 28.5 ns |
-| `keys()` over all entries | 371 µs | 165 µs | 163 µs | 84 µs |
-| `new LRUCache({ max: 100_000 })` | 3.29 ms | 62 ns | 235 µs | 36 ns |
+| `get` hit | 19.3 ns | 18.0 ns | 10.6 ns | 5.5 ns |
+| `get` hit, string keys | 23.1 ns | 23.2 ns | 17.6 ns | 10.6 ns |
+| `get` miss | 9.1 ns | 8.2 ns | 1.1 ns | 1.3 ns |
+| `set`, evicting | 52.6 ns | 46.3 ns | 32.7 ns | 25.9 ns |
+| `set`, existing key | 25.8 ns | 19.6 ns | 16.3 ns | 9.1 ns |
+| `get`, `set` on a miss (80% hits) | 33.2 ns | 33.1 ns | 21.6 ns | 17.9 ns |
+| `delete` then `set` | 77.6 ns | 64.2 ns | 52.4 ns | 45.5 ns |
+| `get` hit, with `ttl` | 24.2 ns | 19.7 ns | 14.3 ns | 6.9 ns |
+| `set` evicting, with `ttl` | 61.7 ns | 57.2 ns | 44.5 ns | 41.6 ns |
+| `set` evicting, with `ttlAutopurge` | 128.7 ns | 61.2 ns | 119.3 ns | 52.4 ns |
+| `set`, existing key, with `ttlAutopurge` | 107.2 ns | 39.4 ns | 122.6 ns | 43.7 ns |
+| `set` evicting, with `maxSize` | 58.7 ns | 55.1 ns | 36.5 ns | 28.5 ns |
+| `keys()` over all entries | 373 µs | 176 µs | 164 µs | 89 µs |
+| `new LRUCache({ max: 100_000 })` | 3.31 ms | 63 ns | 214 µs | 38 ns |
 
 Differences of a few percent are within run-to-run noise.
 
@@ -181,6 +195,7 @@ Memory held by the cache, heap plus typed-array buffers:
 | 10,000 caches of 10 entries, `max: 100` | 37.9 MB | 17.9 MB | 38.9 MB | 19.2 MB |
 | 1,000,000 entries (full) | 54.8 MB | 55.6 MB | 78.9 MB | 82.4 MB |
 | 1,000,000 entries with `ttl` | 70.0 MB | 70.9 MB | 94.1 MB | 97.7 MB |
+| 100,000 entries with `ttl` and `ttlAutopurge` | 33.0 MB | 9.6 MB | 27.7 MB | 13.1 MB |
 
 To reproduce:
 
@@ -219,8 +234,9 @@ fields listed above.
 
 ### How much memory does an entry take?
 
-About 58 bytes on Node for a cache of 1,000,000 numeric entries, and about 74 bytes with a TTL. A
-cache that is not full holds memory only for the slots it has grown to.
+About 58 bytes on Node for a cache of 1,000,000 numeric entries, and about 74 bytes with a TTL.
+`ttlAutopurge` adds about 20 bytes per entry, where lru-cache adds 170 to 250 bytes for the timer
+each entry gets. A cache that is not full holds memory only for the slots it has grown to.
 
 ## License
 

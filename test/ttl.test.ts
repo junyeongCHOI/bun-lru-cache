@@ -11,6 +11,16 @@ const setup = (o: Partial<LRUCache.OptionsBase<string, number, unknown>> = {}) =
   return { c, perf }
 }
 
+// Counts calls to a timer global. Bun restores mock.method mocks again after the file ends,
+// which would put mock.timers' fake back for the files that follow.
+const counter = (name: 'setTimeout' | 'clearTimeout') => {
+  const g = globalThis as unknown as Record<string, (...a: unknown[]) => unknown>
+  const fn = g[name]!
+  const c = { calls: 0, restore: () => void (g[name] = fn) }
+  g[name] = (...a) => (c.calls++, fn(...a))
+  return c
+}
+
 test('entries go stale after ttl', () => {
   const { c, perf } = setup()
   c.set('a', 1)
@@ -137,7 +147,7 @@ test('ttlAutopurge deletes entries when they expire', () => {
     }
     c.set('a', 1).set('b', 2)
     tick(5)
-    // b's timer fires early and re-arms itself
+    // b's bucket runs before b's new expiry and lists it again
     c.get('b', { updateAgeOnGet: true })
     tick(6)
     assert.deepEqual(log, [['a', 'expire']])
@@ -149,14 +159,14 @@ test('ttlAutopurge deletes entries when they expire', () => {
     ])
     assert.equal(c.size, 0)
 
-    // delete and clear cancel the timers
+    // a deleted entry's slot is skipped; clear cancels the timers
     c.set('c', 3).set('d', 4)
     c.delete('c')
     c.clear()
     tick(20)
     assert.equal(log.length, 4)
 
-    // set replaces the timer; ttl 0 removes it
+    // a later expiry is listed again when the first bucket runs; ttl 0 is skipped
     c.set('e', 5)
     tick(5)
     c.set('e', 6, { ttl: 20 })
@@ -173,15 +183,95 @@ test('ttlAutopurge deletes entries when they expire', () => {
     assert.equal(c.get('f'), 8)
     assert.equal(mock.timers.runAll(), undefined)
     assert.equal(c.size, 1)
+  } finally {
+    mock.timers.reset()
+  }
+})
 
-    // pop and eviction cancel the timer of the entry they remove
-    const one = setup({ max: 1, ttlAutopurge: true }).c
-    one.set('x', 1)
-    const cleared = mock.method(globalThis, 'clearTimeout')
-    one.pop()
-    one.set('y', 2).set('z', 3)
-    assert.equal(cleared.mock.callCount(), 2)
-    cleared.mock.restore()
+test('ttlAutopurge shares one timer among entries that expire in the same span', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  const timers = counter('setTimeout')
+  const cleared = counter('clearTimeout')
+  try {
+    const log: string[] = []
+    const { c, perf } = setup({ ttl: 60_000, ttlAutopurge: true, dispose: (_v, k, r) => r === 'expire' && log.push(k) })
+    const tick = (ms: number) => {
+      perf.t += ms
+      mock.timers.tick(ms)
+    }
+    // ttl 60 s has a 512 ms span: expiries 61000 to 61009 all fall in the span ending at 61440
+    for (let i = 0; i < 10; i++, tick(1)) c.set(String(i), i)
+    assert.equal(timers.calls, 1)
+
+    // an earlier expiry moves the entry to an earlier bucket
+    c.set('0', 0, { ttl: 10 })
+    c.set('8', 8, { ttl: 10 })
+    assert.equal(timers.calls, 2)
+    tick(11)
+    assert.deepEqual(log, ['0', '8'])
+
+    // a later expiry stays listed until the bucket runs, which lists it again
+    c.set('1', 1, { ttl: 120_000 })
+    assert.equal(timers.calls, 2)
+    tick(61_439 - perf.t)
+    assert.equal(c.size, 8)
+    tick(1)
+    assert.deepEqual(log, ['0', '8', '9', '2', '3', '4', '5', '6', '7'])
+    assert.deepEqual([...c.keys()], ['1'])
+    assert.equal(timers.calls, 3)
+
+    // a bucket left empty loses its timer
+    assert.equal(cleared.calls, 0)
+    c.set('1', 1, { ttl: 10 })
+    assert.equal(cleared.calls, 1)
+    tick(11)
+    assert.equal(c.size, 0)
+
+    // spans stop at 1024 ms
+    c.set('h', 1, { ttl: 3_600_000 })
+    tick(3_600_000)
+    assert.equal(c.size, 1)
+    tick(1024)
+    assert.equal(c.size, 0)
+    assert.equal(mock.timers.runAll(), undefined)
+  } finally {
+    timers.restore()
+    cleared.restore()
+    mock.timers.reset()
+  }
+})
+
+test('ttlAutopurge keeps its listings when storage grows', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const { c, perf } = setup({ max: 100, ttlAutopurge: true })
+    const tick = (ms: number) => {
+      perf.t += ms
+      mock.timers.tick(ms)
+    }
+    for (let i = 0; i < 40; i++) c.set(String(i), i)
+    c.set('0', 0, { ttl: 5 })
+    tick(6)
+    assert.equal(c.size, 39)
+    assert.equal(c.has('0'), false)
+    tick(5)
+    assert.equal(c.size, 0)
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+test('ttlAutopurge purges the rest of a bucket when dispose throws', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const dispose = (v: number) => {
+      if (v === 1) throw new Error('boom')
+    }
+    const { c, perf } = setup({ ttlAutopurge: true, dispose })
+    c.set('a', 1).set('b', 2).set('c', 3)
+    perf.t += 11
+    assert.throws(() => mock.timers.tick(11), /boom/)
+    assert.equal(c.size, 0)
   } finally {
     mock.timers.reset()
   }

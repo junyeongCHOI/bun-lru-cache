@@ -291,11 +291,20 @@ export namespace LRUCache {
 
 type Status = LRUCache.Status<any, any, any>
 type Timer = ReturnType<typeof setTimeout>
+// autopurge: one timer, and the slots it checks
+type Bucket = [Timer, number[]]
 
 // Clears the pending autopurge timers of a cache that was garbage collected.
-const orphans = new FinalizationRegistry<(Timer | undefined)[]>(timers => {
-  for (const t of timers) if (t) clearTimeout(t)
+const orphans = new FinalizationRegistry<Map<number, Bucket>>(buckets => {
+  for (const b of buckets.values()) clearTimeout(b[0])
 })
+
+// Autopurge puts entries that expire in the same span in one bucket with one timer. A span is the
+// largest power of two up to ttl / 100, kept within 1 to 1024 ms: purges come at most one span late.
+const span = (ttl: number) => {
+  const q = ttl / 100
+  return q < 2 ? 1 : q >= 1024 ? 1024 : 1 << (31 - Math.clz32(q))
+}
 
 /**
  * Entries live in slots: parallel arrays indexed by a slot number, with a
@@ -347,7 +356,12 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   // expiry time per slot (Infinity: none) and its ttl (0: none)
   #exp?: Float64Array
   #ttls?: Float64Array
-  #timers?: (Timer | undefined)[]
+  // autopurge buckets, keyed by the time their span ends
+  #buckets?: Map<number, Bucket>
+  // per slot: the bucket it is listed in (0: none) and its index there. A slot keeps its listing
+  // when its entry is deleted or its expiry moves later; #purge checks what the slot holds.
+  #due?: Float64Array
+  #pos?: Uint32Array
   // what autopurge timers hold, so they do not keep a dropped cache alive
   #self?: WeakRef<LRUCache<any, any, any>>
   #now = 0
@@ -528,6 +542,10 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
       this.#ttls = grow(this.#ttls)
       this.#exp = grow(this.#exp!)
     }
+    if (this.#due) {
+      this.#due = grow(this.#due)
+      this.#pos = grow(this.#pos!)
+    }
     this.#cap = cap
   }
 
@@ -651,9 +669,11 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     this.#ttls = new Float64Array(this.#cap)
     this.#exp = new Float64Array(this.#cap).fill(Infinity)
     if (this.ttlAutopurge) {
-      this.#timers = []
+      this.#buckets = new Map()
+      this.#due = new Float64Array(this.#cap)
+      this.#pos = new Uint32Array(this.#cap)
       this.#self = new WeakRef(this)
-      orphans.register(this, this.#timers)
+      orphans.register(this, this.#buckets)
     }
   }
 
@@ -677,46 +697,73 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     const now = this.#perf.now()
     this.#ttls![i] = ttl
     this.#exp![i] = ttl ? (start ?? now) + ttl : Infinity
-    if (this.#timers) this.#arm(i, ttl ? this.#exp![i]! - now : NaN)
+    if (this.#buckets && ttl) this.#arm(i, this.#exp![i]!, ttl)
   }
 
-  // Age is reset lazily for autopurge: an early timer re-arms itself.
+  // Age is reset lazily for autopurge: the slot's bucket lists it again when it runs.
   #updateAge(i: number) {
     const t = this.#ttls?.[i]
     if (t) this.#exp![i] = this.#perf.now() + t
   }
 
-  // Purge slot i in ms + 1 (1ms after it expires), or never if ms is NaN.
-  // Delays above 2^31-1 fire at once, so they are capped; #purge re-arms.
-  #arm(i: number, ms: number) {
-    const t = this.#timers!
-    if (t[i]) clearTimeout(t[i])
-    t[i] = Number.isNaN(ms)
-      ? undefined
-      : unref(setTimeout(LRUCache.#purger(this.#self!, i), Math.min(Math.max(ms, 0) + 1, 0x7fffffff)))
-  }
-
-  // static, so the timer closes over the WeakRef and not over the cache
-  static #purger(self: WeakRef<LRUCache<any, any, any>>, i: number) {
-    return () => {
-      const c = self.deref()
-      if (c) c.#purge(i)
+  // List slot i in the bucket whose span holds exp. A slot listed in an earlier bucket stays there.
+  #arm(i: number, exp: number, ttl: number) {
+    const g = span(ttl)
+    // at least g: 0 in #due means unlisted, and a start far in the past can make exp negative
+    const t = Math.floor(Math.max(exp, 0) / g) * g + g
+    const due = this.#due!
+    const d = due[i]!
+    if (d !== 0 && d <= t) return
+    const buckets = this.#buckets!
+    const pos = this.#pos!
+    if (d !== 0) {
+      // Listed in a later bucket: move the last slot of its list into its place.
+      const b = buckets.get(d)!
+      const last = b[1].pop()!
+      if (b[1].length === 0) {
+        clearTimeout(b[0])
+        buckets.delete(d)
+      } else if (last !== i) {
+        b[1][pos[i]!] = last
+        pos[last] = pos[i]!
+      }
     }
-  }
-
-  // Callers check #timers first.
-  #clearTimer(i: number) {
-    const t = this.#timers!
-    if (t[i]) {
-      clearTimeout(t[i])
-      t[i] = undefined
+    due[i] = t
+    let b = buckets.get(t)
+    if (b === undefined) {
+      // Delays above 2^31-1 fire at once, so they are capped; #purge lists the slots again.
+      const ms = Math.min(Math.ceil(t - this.#perf.now()), 0x7fffffff)
+      buckets.set(t, (b = [unref(setTimeout(LRUCache.#fire, ms, this.#self!, t)), []]))
     }
+    pos[i] = b[1].push(i) - 1
   }
 
-  #purge(i: number) {
-    this.#timers![i] = undefined
-    if (this.#isStale(i)) this.#delete(this.#keys[i]!, 'expire')
-    else this.#arm(i, this.#exp![i]! - this.#clock())
+  // static, so timers hold the WeakRef and not the cache
+  static #fire(self: WeakRef<LRUCache<any, any, any>>, t: number) {
+    const c = self.deref()
+    if (c) c.#purge(t)
+  }
+
+  // Delete the expired entries of bucket t and list the others again. Every slot is unlisted
+  // first, so a dispose callback that sets or deletes cannot change this list.
+  #purge(t: number) {
+    const s = this.#buckets!.get(t)![1]
+    this.#buckets!.delete(t)
+    const due = this.#due!
+    for (const i of s) due[i] = 0
+    let err: [unknown] | undefined
+    for (const i of s) {
+      const ttl = this.#ttls![i]!
+      if (this.#vals[i] === undefined || !ttl) continue
+      if (!this.#isStale(i)) this.#arm(i, this.#exp![i]!, ttl)
+      else
+        try {
+          this.#delete(this.#keys[i]!, 'expire')
+        } catch (e) {
+          err ??= [e]
+        }
+    }
+    if (err) throw err[0]
   }
 
   #statusTTL(s: Status, i: number) {
@@ -791,7 +838,6 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     // only so much code into one function, and calls that would do nothing count against it.
     if (this.#hooks || this.#fetchMethod) this.#drop(h, k, 'evict')
     if (this.#sizes) this.#removeSize(h)
-    if (this.#timers) this.#clearTimer(h)
     if (free) {
       this.#keys[h] = this.#vals[h] = undefined
       this.#free.push(h)
@@ -813,7 +859,6 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   #delete(k: K, reason: LRUCache.DisposeReason): boolean {
     const i = this.#map.get(k)
     if (i === undefined) return false
-    if (this.#timers) this.#clearTimer(i)
     this.#moves++
     if (this.#size === 1) this.#clear(reason)
     else {
@@ -848,9 +893,12 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     }
     this.#map.clear()
     this.#keys.length = this.#vals.length = 0
-    if (this.#timers) {
-      for (const t of this.#timers) if (t) clearTimeout(t)
-      this.#timers.length = 0
+    if (this.#buckets) {
+      for (const [timer, s] of this.#buckets.values()) {
+        clearTimeout(timer)
+        for (const i of s) this.#due![i] = 0
+      }
+      this.#buckets.clear()
     }
     this.#sizes?.fill(0)
     this.#head = this.#tail = this.#size = this.#calculatedSize = 0

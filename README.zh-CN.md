@@ -5,10 +5,12 @@ bun-lru-cache 是一个用于 Bun 和 Node.js 的 LRU 缓存，速度快、内�
 
 [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | 简体中文
 
-- 与 lru-cache 相比，`get` 命中在 Bun 上快 1.7 到 2.1 倍，`set` 快 1.1 到 1.7 倍；在 Node 上，`get` 最多
-  快 1.1 倍，`set` 最多快 1.4 倍。只有两种情况略慢，差距不超过 0.4 ns：Node 上用字符串键的 `get` 命中，
+- 与 lru-cache 相比，`get` 命中在 Bun 上快 1.7 到 2.1 倍，`set` 快 1.1 到 1.8 倍；在 Node 上，`get` 最多
+  快 1.2 倍，`set` 最多快 1.3 倍。只有两种情况略慢，差距不超过 0.2 ns：Node 上用字符串键的 `get` 命中，
   以及 Bun 上的 `get` 未命中。
-- 空缓存不会为条目预先分配空间。在 Node 上，`new LRUCache({ max: 100_000 })` 只需 62 ns，lru-cache
+- 使用 `ttlAutopurge` 时，到期时间相近的条目共用一个定时器。`set` 比 lru-cache 快 2.1 到 2.8 倍；在 Node
+  上存放 100,000 个条目时，lru-cache 占用 33.0 MB，本库只占 9.6 MB。
+- 空缓存不会为条目预先分配空间。在 Node 上，`new LRUCache({ max: 100_000 })` 只需 63 ns，lru-cache
   需要 3.3 ms。`max: 1_000_000` 的空缓存几乎不占内存，lru-cache 则占用 26.7 MB。
 - 源码只有一个文件，含类型定义约 1,500 行。
 - 用随机操作与 lru-cache 并行运行并对比结果，单元测试覆盖每一行代码。
@@ -98,6 +100,9 @@ API 与 lru-cache v11 相同。各选项的详细说明见 lru-cache 的
   第一个异常。lru-cache 在这种情况下可能出现 `calculatedSize` 错误，或已经 dispose 的值仍留在缓存中。
 - 使用 `ttlAutopurge` 时，等待中的定时器不会让已丢弃的缓存继续占用内存。lru-cache 中，缓存及其条目会一直
   留在内存里，直到最后一个定时器触发，最长可达 `ttl`。
+- 使用 `ttlAutopurge` 时，条目会在过期后 TTL 的 1% 以内删除。TTL 小于 100 ms 时为 1 ms 以内，任何情况下都
+  不超过 1,024 ms。lru-cache 在过期约 1 ms 后删除。读取时不会返回已过期的条目，但在删除之前它仍计入
+  `size`，`dispose` 也会推迟到那时。
 - 使用 `ttlAutopurge` 时，通过 `start` 写入或由 `load()` 恢复的条目会在到期时删除。lru-cache 则要从写入时
   起再等满一个 `ttl` 才删除。
 - 在 `perf` 时钟上从时刻 `0` 开始计算 TTL 的条目同样会过期，lru-cache 把这类条目当作没有 TTL。`dump()`
@@ -113,7 +118,7 @@ API 与 lru-cache v11 相同。各选项的详细说明见 lru-cache 的
 | `prev`, `next` | `Uint32Array` | 按使用顺序相邻的槽位 | 始终 |
 | `exp`, `ttls` | `Float64Array` | 到期时间和 TTL | 第一次使用 TTL 时 |
 | `sizes` | `Float64Array` | 条目大小 | 指定 `maxSize` 或 `maxEntrySize` 时 |
-| `timers` | `Array` | 自动清除的定时器 | 开启 `ttlAutopurge` 时 |
+| `due`, `pos` | `Float64Array`, `Uint32Array` | 自动清除的桶，以及在其列表中的位置 | 开启 `ttlAutopurge` 时 |
 
 - `prev` 和 `next` 组成一个双向链表，从最久未使用的条目（head）连到最近使用的条目（tail）。把条目标记为
   最近使用只需改写几个整数，不分配内存。
@@ -132,8 +137,12 @@ API 与 lru-cache v11 相同。各选项的详细说明见 lru-cache 的
 - 迭代器直接沿链表遍历，不做复制。只有在遍历过程中缓存顺序发生变化时，才记录已访问的条目。
 - 省略选项对象的调用共用一个用 `Object.freeze` 冻结的默认对象，`disposeAfter` 的队列复用同一个数组，
   两者都不分配内存。
-- `ttlAutopurge` 的定时器经过 unref，不会阻止进程退出，并通过 `WeakRef` 访问缓存。
-  重置条目的存活时间时不会动定时器；定时器提前触发时会读取新的到期时间并重新设置。
+- 使用 `ttlAutopurge` 时，在同一区间内过期的条目共用一个桶。桶由一个定时器和一个槽位列表组成。区间长度是
+  不超过 TTL 1% 的最大 2 的幂，限定在 1 ms 到 1,024 ms 之间。TTL 为 60 秒时区间为 512 ms，超过 102 秒时为
+  1,024 ms。lru-cache 为每个条目设一个定时器，每次 `set` 都重新设置。
+- 每个槽位最多只在一个桶里。到期时间提前时，把槽位移到更早的桶，变空的桶会清除自己的定时器。删除条目或
+  推迟到期时间时什么都不做：桶触发时跳过空槽位，把尚未过期的条目重新放入列表。
+- 自动清除的定时器经过 unref，不会阻止进程退出，并通过 `WeakRef` 访问缓存。
 
 已满的缓存比 lru-cache 多占 1% 到 5% 的内存，因为键和值的数组是追加增长的，而不是预先分配。预先分配
 非常大的数组可能会让 Bun 的引擎 JavaScriptCore 切换到较慢的数组模式。
@@ -142,22 +151,24 @@ API 与 lru-cache v11 相同。各选项的详细说明见 lru-cache 的
 
 测试环境为 Apple M5、Node 22.21.1、Bun 1.4.5，使用 [mitata](https://github.com/evanwashere/mitata)
 测量。每个缓存包含 10,000 个条目，表中每一格都是在独立进程中只运行一个库和一个场景的结果。数值为单次操作的
-平均耗时，取两次及以上运行中的最低值，越低越快。
+平均耗时，取三次运行中的最低值，越低越快。
 
 | 操作 | Node: lru-cache | Node: this | Bun: lru-cache | Bun: this |
 | --- | ---: | ---: | ---: | ---: |
-| `get` 命中 | 17.9 ns | 16.2 ns | 10.8 ns | 6.0 ns |
-| `get` 命中，字符串键 | 21.2 ns | 21.6 ns | 17.6 ns | 10.2 ns |
-| `get` 未命中 | 5.0 ns | 4.4 ns | 1.1 ns | 1.2 ns |
-| `set`，触发淘汰 | 56.2 ns | 47.5 ns | 36.0 ns | 26.4 ns |
-| `set`，已有的键 | 25.5 ns | 17.8 ns | 15.3 ns | 9.0 ns |
-| 80% `get`，20% `set` | 18.4 ns | 15.1 ns | 11.1 ns | 7.8 ns |
-| 先 `delete` 再 `set` | 76.4 ns | 67.5 ns | 54.1 ns | 49.3 ns |
-| `get` 命中，使用 `ttl` | 19.5 ns | 17.2 ns | 14.3 ns | 6.7 ns |
-| `set` 触发淘汰，使用 `ttl` | 60.4 ns | 55.3 ns | 44.7 ns | 40.5 ns |
-| `set` 触发淘汰，使用 `maxSize` | 54.6 ns | 53.2 ns | 36.4 ns | 28.5 ns |
-| 遍历全部条目的 `keys()` | 371 µs | 165 µs | 163 µs | 84 µs |
-| `new LRUCache({ max: 100_000 })` | 3.29 ms | 62 ns | 235 µs | 36 ns |
+| `get` 命中 | 19.3 ns | 18.0 ns | 10.6 ns | 5.5 ns |
+| `get` 命中，字符串键 | 23.1 ns | 23.2 ns | 17.6 ns | 10.6 ns |
+| `get` 未命中 | 9.1 ns | 8.2 ns | 1.1 ns | 1.3 ns |
+| `set`，触发淘汰 | 52.6 ns | 46.3 ns | 32.7 ns | 25.9 ns |
+| `set`，已有的键 | 25.8 ns | 19.6 ns | 16.3 ns | 9.1 ns |
+| `get`，未命中时 `set`（命中率 80%） | 33.2 ns | 33.1 ns | 21.6 ns | 17.9 ns |
+| 先 `delete` 再 `set` | 77.6 ns | 64.2 ns | 52.4 ns | 45.5 ns |
+| `get` 命中，使用 `ttl` | 24.2 ns | 19.7 ns | 14.3 ns | 6.9 ns |
+| `set` 触发淘汰，使用 `ttl` | 61.7 ns | 57.2 ns | 44.5 ns | 41.6 ns |
+| `set` 触发淘汰，使用 `ttlAutopurge` | 128.7 ns | 61.2 ns | 119.3 ns | 52.4 ns |
+| `set`，已有的键，使用 `ttlAutopurge` | 107.2 ns | 39.4 ns | 122.6 ns | 43.7 ns |
+| `set` 触发淘汰，使用 `maxSize` | 58.7 ns | 55.1 ns | 36.5 ns | 28.5 ns |
+| 遍历全部条目的 `keys()` | 373 µs | 176 µs | 164 µs | 89 µs |
+| `new LRUCache({ max: 100_000 })` | 3.31 ms | 63 ns | 214 µs | 38 ns |
 
 几个百分点以内的差异属于多次运行之间的正常波动。
 
@@ -170,6 +181,7 @@ API 与 lru-cache v11 相同。各选项的详细说明见 lru-cache 的
 | 10,000 个各含 10 个条目的缓存，`max: 100` | 37.9 MB | 17.9 MB | 38.9 MB | 19.2 MB |
 | 1,000,000 个条目（已满） | 54.8 MB | 55.6 MB | 78.9 MB | 82.4 MB |
 | 1,000,000 个条目，使用 `ttl` | 70.0 MB | 70.9 MB | 94.1 MB | 97.7 MB |
+| 100,000 个条目，使用 `ttl` 和 `ttlAutopurge` | 33.0 MB | 9.6 MB | 27.7 MB | 13.1 MB |
 
 复现方法：
 
@@ -206,7 +218,8 @@ npm test  # 先运行 node --test，再运行 bun test
 
 ### 每个条目占用多少内存？
 
-在 Node 上，存放 1,000,000 个数字条目的缓存每个条目约 58 字节，使用 TTL 时约 74 字节。未满的缓存只占用
+在 Node 上，存放 1,000,000 个数字条目的缓存每个条目约 58 字节，使用 TTL 时约 74 字节。`ttlAutopurge` 每个条目约
+再多 20 字节，而 lru-cache 为每个条目的定时器多用 170 到 250 字节。未满的缓存只占用
 已经增长出来的槽位所需的内存。
 
 ## 许可证
