@@ -16,8 +16,8 @@ const setup = (o: Partial<LRUCache.OptionsBase<string, number, unknown>> = {}) =
 const counter = (name: 'setTimeout' | 'clearTimeout') => {
   const g = globalThis as unknown as Record<string, (...a: unknown[]) => unknown>
   const fn = g[name]!
-  const c = { calls: 0, restore: () => void (g[name] = fn) }
-  g[name] = (...a) => (c.calls++, fn(...a))
+  const c = { calls: 0, delays: [] as unknown[], restore: () => void (g[name] = fn) }
+  g[name] = (...a) => (c.calls++, c.delays.push(a[1]), fn(...a))
   return c
 }
 
@@ -233,6 +233,12 @@ test('ttlAutopurge shares one timer among entries that expire in the same span',
     assert.equal(c.size, 1)
     tick(1024)
     assert.equal(c.size, 0)
+
+    // a span that already ended gets a delay of 0, not a negative one, which prints a warning
+    c.set('p', 1, { ttl: 10, start: perf.t - 100 })
+    tick(0)
+    assert.equal(c.size, 0)
+    assert.ok(timers.delays.every(ms => typeof ms === 'number' && ms >= 0), String(timers.delays))
     assert.equal(mock.timers.runAll(), undefined)
   } finally {
     timers.restore()

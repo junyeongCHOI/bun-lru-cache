@@ -731,8 +731,9 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     due[i] = t
     let b = buckets.get(t)
     if (b === undefined) {
-      // Delays above 2^31-1 fire at once, so they are capped; #purge lists the slots again.
-      const ms = Math.min(Math.ceil(t - this.#perf.now()), 0x7fffffff)
+      // A negative delay prints a warning and one above 2^31-1 fires at once, so both are
+      // clamped; a timer that runs early lists its slots again.
+      const ms = Math.min(Math.max(Math.ceil(t - this.#perf.now()), 0), 0x7fffffff)
       buckets.set(t, (b = [unref(setTimeout(LRUCache.#fire, ms, this.#self!, t)), []]))
     }
     pos[i] = b[1].push(i) - 1
