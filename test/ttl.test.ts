@@ -267,6 +267,26 @@ test('ttlAutopurge keeps its listings when storage grows', () => {
   }
 })
 
+test('ttlAutopurge lists 2^16 slots in one bucket', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const max = 0x10000
+    const { c, perf } = setup({ max, ttl: 1000, ttlAutopurge: true })
+    for (let i = 0; i < max; i++) c.set(String(i), i)
+    // moves the first slot out of the full list, which fills its place with the last one
+    c.set('0', 0, { ttl: 5 })
+    perf.t += 6
+    mock.timers.tick(6)
+    assert.equal(c.size, max - 1)
+    // spans are 8 ms
+    perf.t += 1010
+    mock.timers.tick(1010)
+    assert.equal(c.size, 0)
+  } finally {
+    mock.timers.reset()
+  }
+})
+
 test('ttlAutopurge purges the rest of a bucket when dispose throws', () => {
   mock.timers.enable({ apis: ['setTimeout'] })
   try {

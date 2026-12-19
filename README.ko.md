@@ -128,10 +128,10 @@ TTL 정보, 크기, fetch 진행 상태가 들어갑니다.
 | 배열 | 타입 | 담는 값 | 만드는 시점 |
 | --- | --- | --- | --- |
 | `keys`, `vals` | `Array` | 키와 값 | 항상 |
-| `prev`, `next` | `Uint32Array` | 사용 순서상 앞뒤 슬롯 | 항상 |
+| `prev`, `next` | `Uint16Array` 또는 `Uint32Array` | 사용 순서상 앞뒤 슬롯 | 항상 |
 | `exp`, `ttls` | `Float64Array` | 만료 시각과 TTL | TTL을 처음 쓸 때 |
 | `sizes` | `Float64Array` | 항목 크기 | `maxSize`나 `maxEntrySize`를 지정했을 때 |
-| `due`, `pos` | `Float64Array`, `Uint32Array` | 자동 삭제 버킷과 그 목록 안의 위치 | `ttlAutopurge`를 켰을 때 |
+| `due`, `pos` | `Float64Array`, `Uint16Array` 또는 `Uint32Array` | 자동 삭제 버킷과 그 목록 안의 위치 | `ttlAutopurge`를 켰을 때 |
 
 - `prev`와 `next`는 가장 오래전에 쓴 항목(head)부터 가장 최근에 쓴 항목(tail)까지 잇는 양방향
   연결 리스트입니다. 항목을 최근 사용으로 표시할 때는 정수 몇 개만 고치고 메모리는 할당하지 않습니다.
@@ -198,7 +198,7 @@ Apple M5, Node 22.21.1, Bun 1.4.5 환경에서 [mitata](https://github.com/evanw
 | --- | ---: | ---: | ---: | ---: |
 | 빈 캐시, `max: 1_000_000` | 26.7 MB | ~0 | 26.7 MB | ~0 |
 | 항목 100,000개, `max: 1_000_000` | 30.3 MB | 6.3 MB | 33.4 MB | 9.6 MB |
-| 항목 10개짜리 캐시 10,000개, `max: 100` | 37.9 MB | 17.9 MB | 38.9 MB | 19.2 MB |
+| 항목 10개짜리 캐시 10,000개, `max: 100` | 37.9 MB | 17.5 MB | 38.9 MB | 18.6 MB |
 | 항목 1,000,000개(가득 참) | 54.8 MB | 55.6 MB | 78.9 MB | 82.4 MB |
 | 항목 1,000,000개, `ttl` 사용 | 70.0 MB | 70.9 MB | 94.1 MB | 97.7 MB |
 | 항목 100,000개, `ttl`과 `ttlAutopurge` 사용 | 33.0 MB | 9.6 MB | 27.7 MB | 13.1 MB |
@@ -242,7 +242,8 @@ lru-cache의 `diagnostics_channel` 추적, `unsafeExposeInternals`, 위에 적�
 
 Node에서 숫자 항목 1,000,000개를 담은 캐시 기준으로 항목당 약 58바이트, TTL을 쓰면 약 74바이트입니다.
 `ttlAutopurge`는 항목당 약 20바이트를 더 씁니다. lru-cache는 항목마다 타이머를 두느라 170~250바이트를
-더 씁니다. 가득 차지 않은 캐시는 지금까지 늘어난 슬롯만큼만 메모리를 씁니다.
+더 씁니다. 가득 차지 않은 캐시는 지금까지 늘어난 슬롯만큼만 메모리를 씁니다. `max`가 65,536 이하이면
+슬롯 번호를 16비트로 저장해 항목당 8바이트를 덜 씁니다.
 
 ## 라이선스
 

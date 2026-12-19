@@ -125,10 +125,10 @@ A `Map` gives the slot number of each key. Slot `i` of every array below belongs
 | Array | Type | Holds | Created |
 | --- | --- | --- | --- |
 | `keys`, `vals` | `Array` | key and value | always |
-| `prev`, `next` | `Uint32Array` | neighbor slots in recency order | always |
+| `prev`, `next` | `Uint16Array` or `Uint32Array` | neighbor slots in recency order | always |
 | `exp`, `ttls` | `Float64Array` | expiry time and TTL | when a TTL is first used |
 | `sizes` | `Float64Array` | entry size | with `maxSize` or `maxEntrySize` |
-| `due`, `pos` | `Float64Array`, `Uint32Array` | purge bucket, and place in its list | with `ttlAutopurge` |
+| `due`, `pos` | `Float64Array`, `Uint16Array` or `Uint32Array` | purge bucket, and place in its list | with `ttlAutopurge` |
 
 - `prev` and `next` form a doubly linked list from the least recently used entry (head) to the
   most recent (tail). Marking an entry as used rewrites a few integers and allocates nothing.
@@ -195,7 +195,7 @@ Memory held by the cache, heap plus typed-array buffers:
 | --- | ---: | ---: | ---: | ---: |
 | Empty, `max: 1_000_000` | 26.7 MB | ~0 | 26.7 MB | ~0 |
 | 100,000 entries, `max: 1_000_000` | 30.3 MB | 6.3 MB | 33.4 MB | 9.6 MB |
-| 10,000 caches of 10 entries, `max: 100` | 37.9 MB | 17.9 MB | 38.9 MB | 19.2 MB |
+| 10,000 caches of 10 entries, `max: 100` | 37.9 MB | 17.5 MB | 38.9 MB | 18.6 MB |
 | 1,000,000 entries (full) | 54.8 MB | 55.6 MB | 78.9 MB | 82.4 MB |
 | 1,000,000 entries with `ttl` | 70.0 MB | 70.9 MB | 94.1 MB | 97.7 MB |
 | 100,000 entries with `ttl` and `ttlAutopurge` | 33.0 MB | 9.6 MB | 27.7 MB | 13.1 MB |
@@ -240,6 +240,7 @@ fields listed above.
 About 58 bytes on Node for a cache of 1,000,000 numeric entries, and about 74 bytes with a TTL.
 `ttlAutopurge` adds about 20 bytes per entry, where lru-cache adds 170 to 250 bytes for the timer
 each entry gets. A cache that is not full holds memory only for the slots it has grown to.
+With a `max` of 65,536 or less, slot numbers are stored in 16 bits, which saves 8 bytes per entry.
 
 ## License
 

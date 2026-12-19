@@ -117,10 +117,10 @@ API 与 lru-cache v11 相同。各选项的详细说明见 lru-cache 的
 | 数组 | 类型 | 内容 | 创建时机 |
 | --- | --- | --- | --- |
 | `keys`, `vals` | `Array` | 键和值 | 始终 |
-| `prev`, `next` | `Uint32Array` | 按使用顺序相邻的槽位 | 始终 |
+| `prev`, `next` | `Uint16Array` 或 `Uint32Array` | 按使用顺序相邻的槽位 | 始终 |
 | `exp`, `ttls` | `Float64Array` | 到期时间和 TTL | 第一次使用 TTL 时 |
 | `sizes` | `Float64Array` | 条目大小 | 指定 `maxSize` 或 `maxEntrySize` 时 |
-| `due`, `pos` | `Float64Array`, `Uint32Array` | 自动清除的桶，以及在其列表中的位置 | 开启 `ttlAutopurge` 时 |
+| `due`, `pos` | `Float64Array`, `Uint16Array` 或 `Uint32Array` | 自动清除的桶，以及在其列表中的位置 | 开启 `ttlAutopurge` 时 |
 
 - `prev` 和 `next` 组成一个双向链表，从最久未使用的条目（head）连到最近使用的条目（tail）。把条目标记为
   最近使用只需改写几个整数，不分配内存。
@@ -180,7 +180,7 @@ API 与 lru-cache v11 相同。各选项的详细说明见 lru-cache 的
 | --- | ---: | ---: | ---: | ---: |
 | 空缓存，`max: 1_000_000` | 26.7 MB | ~0 | 26.7 MB | ~0 |
 | 100,000 个条目，`max: 1_000_000` | 30.3 MB | 6.3 MB | 33.4 MB | 9.6 MB |
-| 10,000 个各含 10 个条目的缓存，`max: 100` | 37.9 MB | 17.9 MB | 38.9 MB | 19.2 MB |
+| 10,000 个各含 10 个条目的缓存，`max: 100` | 37.9 MB | 17.5 MB | 38.9 MB | 18.6 MB |
 | 1,000,000 个条目（已满） | 54.8 MB | 55.6 MB | 78.9 MB | 82.4 MB |
 | 1,000,000 个条目，使用 `ttl` | 70.0 MB | 70.9 MB | 94.1 MB | 97.7 MB |
 | 100,000 个条目，使用 `ttl` 和 `ttlAutopurge` | 33.0 MB | 9.6 MB | 27.7 MB | 13.1 MB |
@@ -222,7 +222,7 @@ npm test  # 先运行 node --test，再运行 bun test
 
 在 Node 上，存放 1,000,000 个数字条目的缓存每个条目约 58 字节，使用 TTL 时约 74 字节。`ttlAutopurge` 每个条目约
 再多 20 字节，而 lru-cache 为每个条目的定时器多用 170 到 250 字节。未满的缓存只占用
-已经增长出来的槽位所需的内存。
+已经增长出来的槽位所需的内存。`max` 不超过 65,536 时，槽位编号用 16 位保存，每个条目少用 8 字节。
 
 ## 许可证
 

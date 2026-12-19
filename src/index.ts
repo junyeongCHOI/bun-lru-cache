@@ -19,6 +19,10 @@ const opt = <T>(v: T | undefined, d: T): T => (v === undefined ? d : v)
 // Shared default for omitted option bags, so hot paths never allocate one.
 const EMPTY = Object.freeze({}) as never
 
+// Slot numbers. Below 2^16 slots they take half the memory, and more of the list stays in CPU cache.
+type Slots = Uint16Array | Uint32Array
+const slots = (max: number, n: number): Slots => (max && max <= 0x10000 ? new Uint16Array(n) : new Uint32Array(n))
+
 let warned = false
 
 /** A pending `fetchMethod` call, stored in place of the value until it settles. */
@@ -345,8 +349,8 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   #map = new Map<K, number>()
   #keys: (K | undefined)[] = []
   #vals: (V | BF<V> | undefined)[] = []
-  #next: Uint32Array
-  #prev: Uint32Array
+  #next: Slots
+  #prev: Slots
   #head = 0
   #tail = 0
   #free: number[] = []
@@ -361,7 +365,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   // per slot: the bucket it is listed in (0: none) and its index there. A slot keeps its listing
   // when its entry is deleted or its expiry moves later; #purge checks what the slot holds.
   #due?: Float64Array
-  #pos?: Uint32Array
+  #pos?: Slots
   // what autopurge timers hold, so they do not keep a dropped cache alive
   #self?: WeakRef<LRUCache<any, any, any>>
   #now = 0
@@ -441,8 +445,8 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     }
     this.#hooks = !!(this.#dispose || this.#onInsert || this.#disposeAfter)
     this.#cap = max ? Math.min(max, 16) : 16
-    this.#next = new Uint32Array(this.#cap)
-    this.#prev = new Uint32Array(this.#cap)
+    this.#next = slots(max, this.#cap)
+    this.#prev = slots(max, this.#cap)
 
     this.backgroundFetchSize = backgroundFetchSize
     this.sizeCalculation = sizeCalculation
@@ -530,7 +534,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
 
   #grow() {
     const cap = this.#max ? Math.min(this.#max, this.#cap * 2) : this.#cap * 2
-    const grow = <T extends Uint32Array | Float64Array>(a: T): T => {
+    const grow = <T extends Slots | Float64Array>(a: T): T => {
       const b = new (a.constructor as new (n: number) => T)(cap)
       b.set(a)
       return b
@@ -671,7 +675,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     if (this.ttlAutopurge) {
       this.#buckets = new Map()
       this.#due = new Float64Array(this.#cap)
-      this.#pos = new Uint32Array(this.#cap)
+      this.#pos = slots(this.#max, this.#cap)
       this.#self = new WeakRef(this)
       orphans.register(this, this.#buckets)
     }

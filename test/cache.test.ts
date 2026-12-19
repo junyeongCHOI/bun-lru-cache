@@ -108,6 +108,20 @@ test('grows storage up to max, or without bound', () => {
   assert.equal(u.get(499), 499)
 })
 
+test('keeps recency order at 2^16 slots, the most that 16-bit links hold', () => {
+  for (const max of [0x10000, 0x10001]) {
+    const c = new LRUCache<number, number>({ max })
+    for (let i = 0; i <= max; i++) c.set(i, i)
+    assert.equal(c.size, max)
+    assert.equal(c.has(0), false)
+    c.get(1)
+    c.set(max + 1, 0)
+    const k = [...c.rkeys()]
+    assert.deepEqual([k[0], k[1], k.at(-2), k.at(-1)], [3, 4, 1, max + 1])
+    assert.equal(k.length, max)
+  }
+})
+
 test('iterates in recency order', () => {
   const c = new LRUCache<number, string>({ max: 5 })
   for (let i = 0; i < 5; i++) c.set(i, String(i))
