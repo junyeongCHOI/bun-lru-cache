@@ -1,5 +1,7 @@
 # bun-lru-cache
 
+[![npm](https://img.shields.io/npm/v/bun-lru-cache)](https://www.npmjs.com/package/bun-lru-cache)
+
 bun-lru-cache는 Bun과 Node.js에서 쓰는 LRU 캐시입니다. 빠르고 메모리를 적게 쓰며, 의존성 없이
 TypeScript로 작성했습니다. [lru-cache](https://github.com/isaacs/node-lru-cache) v11과 API가 같아서
 import 경로만 바꾸면 기존 코드를 그대로 쓸 수 있습니다.
