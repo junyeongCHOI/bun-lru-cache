@@ -17,6 +17,8 @@ test('validates options', () => {
     [{ maxSize: 10 }, /sizeOf/],
     [{ max: 1, ttl: -1 }, /ttl/],
     [{ max: 1, ttl: NaN }, /ttl/],
+    [{ max: 1, ttl: '60000' }, /ttl/],
+    [{ max: 1, ttl: null }, /ttl/],
     [{ max: 1, dispose: 1 }, /dispose/],
     [{ max: 1, fetchMethod: 'x' }, /fetchMethod/],
     [{ max: 1, memoMethod: {} }, /memoMethod/],
@@ -274,6 +276,20 @@ test('dispose may change the cache', () => {
   for (let i = 0; i < 5; i++) d.set(i, i)
   d.clear()
   assert.deepEqual([...d.keys()].sort(), [100, 101, 102])
+})
+
+test('clear disposes every entry of a large cache, least recently used first', () => {
+  const log: number[] = []
+  const c = new LRUCache<number, number>({ max: 5000, dispose: v => log.push(v) })
+  for (let i = 0; i < 5000; i++) c.set(i, i)
+  c.clear()
+  assert.equal(log.length, 5000)
+  assert.ok(log.every((v, i) => v === i))
+  // the queue works as before
+  log.length = 0
+  c.set(1, 1).set(1, 2)
+  c.delete(1)
+  assert.deepEqual(log, [1, 2])
 })
 
 test('a throwing dispose still completes the operation and the other disposals, then rethrows', () => {

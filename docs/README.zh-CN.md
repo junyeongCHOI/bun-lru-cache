@@ -82,22 +82,22 @@ const files = new LRUCache<string, Buffer>({
 | `dispose(value, key, reason)` | 条目离开缓存后调用。`reason` 是 `'evict'`、`'expire'`、`'delete'` 或 `'set'`（被新值替换）。 |
 | `fetchMethod(key, signal)` | `fetch()` 加载缓存中没有的值时使用，可以返回 Promise。 |
 | `memoMethod(key)` | `memo()` 计算缓存中没有的值时使用。 |
-| `perf` | TTL 使用的时钟，即带有以毫秒为单位的 `now()` 的对象，每次检查都会读取。默认的 `performance` 每毫秒最多读取一次。 |
+| `perf` | TTL 使用的时钟，即带有以毫秒为单位的 `now()` 的对象，每次检查都会读取。默认的 `performance` 在每次 `set()` 时读取，其他检查沿用上次的读数，直到 1 ms 定时器运行；因此在长时间的同步工作中，与 lru-cache 一样可能读到已过期的条目。 |
 
 | 方法 | |
 | --- | --- |
 | `get(key)` | 返回值，并把条目标记为最近使用。已过期的条目会被删除。 |
 | `set(key, value, ttl?)` | 添加或替换条目，并标记为最近使用。传入 `ttl` 时用它代替默认值。设为 `undefined` 会删除该键。 |
 | `peek(key)`, `has(key)` | 返回值或是否存在，不改变使用顺序。 |
-| `delete(key)` | 删除条目，并中止该键正在进行的 `fetch()`。条目存在时返回 `true`。 |
+| `delete(key)` | 删除条目，并中止该键正在进行的 `fetch()`。键存在时返回 `true`，即使已过期。 |
 | `clear()` | 删除所有条目，并中止所有正在进行的 `fetch()`。 |
 | `fetch(key)` | 返回缓存的值；没有时用 `fetchMethod` 加载、存入缓存后返回。 |
 | `memo(key)` | 返回缓存的值；没有时用 `memoMethod` 计算、存入缓存后返回。 |
 | `ttlOf(key)` | 到期前剩余的毫秒数。没有 TTL 时为 `Infinity`，条目不存在或已过期时为 `0`。 |
 | `keys()`, `values()`, `entries()`, `[Symbol.iterator]` | 从最近使用的条目开始遍历，跳过已过期的条目。 |
-| `size`, `calculatedSize`, `max`, `maxSize`, `ttl` | 条目数、总大小，以及各选项的值。 |
+| `size`, `calculatedSize`, `max`, `maxSize`, `ttl` | 条目数（已过期的条目在删除前也计入）、总大小，以及各选项的值。 |
 
-- 键和值不能是 `undefined` 或 `null`。
+- 键和值的类型不接受 `undefined` 和 `null`。设置 `undefined` 会删除该键。
 - `dispose` 在移除条目的操作完成之后才运行，因此回调中可以读取或修改缓存。如果回调抛出异常，其余的
   `dispose` 调用仍会全部运行，之后再重新抛出第一个异常。
 - 在 `fetch()` 加载某个键期间，对该键调用 `set()`、`delete()` 或 `clear()` 会中止这次加载的 signal。

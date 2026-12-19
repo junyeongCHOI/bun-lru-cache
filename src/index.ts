@@ -22,7 +22,10 @@ export interface Options<K, V> {
   fetchMethod?: (key: K, signal: AbortSignal) => V | undefined | PromiseLike<V | undefined>
   /** Computes missing values for `memo()`. */
   memoMethod?: (key: K) => V
-  /** Clock for TTLs, read on every check. By default `performance`, read at most once per ms. */
+  /**
+   * Clock for TTLs, read on every check. By default `performance`: `set()` reads it, and other
+   * checks reuse a reading until a 1 ms timer runs, which synchronous work delays.
+   */
   perf?: { now(): number }
 }
 
@@ -30,7 +33,8 @@ type Slots = Uint16Array | Uint32Array
 type Timer = ReturnType<typeof setTimeout>
 // autopurge: one timer, and the slots it checks
 type Bucket = [Timer, number[]]
-type Load<V> = { ac: AbortController; p: Promise<V | undefined> }
+// p is unset while fetchMethod runs, until it first awaits
+type Load<V> = { ac: AbortController; p?: Promise<V | undefined> }
 
 const isCount = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0
 
@@ -75,7 +79,7 @@ export class LRUCache<K extends {}, V extends {}> {
   readonly #fetchMethod?: (key: K, signal: AbortSignal) => V | undefined | PromiseLike<V | undefined>
   readonly #memoMethod?: (key: K) => V
   readonly #perf: { now(): number }
-  // the default clock is cached for 1 ms; a custom one is read on every check
+  // the default clock is cached for reads; a custom one is read on every check
   readonly #cached: boolean
   readonly #autopurge: boolean
 
@@ -107,8 +111,10 @@ export class LRUCache<K extends {}, V extends {}> {
   #pos?: Slots
   // what autopurge timers hold, so they do not keep a dropped cache alive
   #self?: WeakRef<LRUCache<any, any>>
-  // removed entries waiting for dispose: flat [value, key, reason] triples
+  // removed entries waiting for dispose: flat [value, key, reason] triples in the first #dn
+  // places. The array is not shrunk after each flush, so queueing allocates nothing.
   #dq?: unknown[]
+  #dn = 0
   #flushing = false
   #loads?: Map<K, Load<V>>
   // no sizes, dispose, fetchMethod or TTLs: set() takes the short path
@@ -120,7 +126,7 @@ export class LRUCache<K extends {}, V extends {}> {
     if (!isCount(maxSize)) throw new TypeError('maxSize must be a non-negative integer')
     if (max === 0 && maxSize === 0) throw new TypeError('max or maxSize is required')
     if (maxSize !== 0 && typeof sizeOf !== 'function') throw new TypeError('maxSize requires a sizeOf function')
-    if (!(ttl >= 0)) throw new TypeError('ttl must be a non-negative number')
+    if (!(typeof ttl === 'number' && ttl >= 0)) throw new TypeError('ttl must be a non-negative number')
     if (!isFn(dispose)) throw new TypeError('dispose must be a function')
     if (!isFn(fetchMethod)) throw new TypeError('fetchMethod must be a function')
     if (!isFn(memoMethod)) throw new TypeError('memoMethod must be a function')
@@ -153,7 +159,7 @@ export class LRUCache<K extends {}, V extends {}> {
     if (ttl) this.#initTTL()
   }
 
-  /** Number of entries. */
+  /** Number of entries, including expired ones not yet removed. */
   get size(): number {
     return this.#size
   }
@@ -248,7 +254,7 @@ export class LRUCache<K extends {}, V extends {}> {
     if (this.#n !== 0) this.#drain()
     const h = this.#head
     const k = this.#keys[h]!
-    if (this.#dq) this.#dq.push(this.#vals[h], k, 'evict')
+    if (this.#dq) this.#queue(this.#vals[h], k, 'evict')
     this.#map.delete(k)
     this.#head = this.#next[h]!
     this.#size--
@@ -259,7 +265,7 @@ export class LRUCache<K extends {}, V extends {}> {
   // k is the key in slot i, passed to save a read
   #remove(i: number, k: K, reason: DisposeReason) {
     if (this.#n !== 0) this.#drain()
-    if (this.#dq) this.#dq.push(this.#vals[i], k, reason)
+    if (this.#dq) this.#queue(this.#vals[i], k, reason)
     this.#map.delete(k)
     this.#keys[i] = this.#vals[i] = undefined
     if (i === this.#head) this.#head = this.#next[i]!
@@ -275,21 +281,33 @@ export class LRUCache<K extends {}, V extends {}> {
     if (this.#sizes) this.#total -= this.#sizes[i]!
   }
 
+  #queue(v: V | undefined, k: K | undefined, reason: DisposeReason) {
+    const q = this.#dq!
+    const n = this.#dn
+    q[n] = v
+    q[n + 1] = k
+    q[n + 2] = reason
+    this.#dn = n + 3
+  }
+
   // Run dispose for the removed entries, after the operation that removed them. Entries removed
   // by a dispose call join the same queue. The first error is rethrown once all have run.
   #flush() {
-    if (this.#flushing || this.#dq!.length === 0) return
+    if (this.#flushing || this.#dn === 0) return
     this.#flushing = true
     const q = this.#dq!
     let err: [unknown] | undefined
-    for (let j = 0; j < q.length; j += 3) {
+    for (let j = 0; j < this.#dn; j += 3) {
       try {
         this.#dispose!(q[j] as V, q[j + 1] as K, q[j + 2] as DisposeReason)
       } catch (e) {
         err ??= [e]
       }
+      q[j] = q[j + 1] = undefined
     }
-    q.length = 0
+    // a queue that held over 1024 entries, as clear() makes, is let go
+    if (this.#dn > 3072) q.length = 0
+    this.#dn = 0
     this.#flushing = false
     if (err) throw err[0]
   }
@@ -308,14 +326,20 @@ export class LRUCache<K extends {}, V extends {}> {
     }
   }
 
-  #clock() {
-    if (this.#now !== 0) return this.#now
+  // A fresh reading, which reads reuse until a timer clears it.
+  #time() {
     const n = this.#perf.now()
     if (this.#cached) {
+      if (this.#now === 0) unref(setTimeout(() => (this.#now = 0), 1))
       this.#now = n
-      unref(setTimeout(() => (this.#now = 0), 1))
     }
     return n
+  }
+
+  // For reads. The cached reading lags during synchronous work, so expired entries may live on
+  // until it ends, as in lru-cache. Expiry times are counted from fresh readings.
+  #clock() {
+    return this.#now !== 0 ? this.#now : this.#time()
   }
 
   #expired(i: number) {
@@ -323,15 +347,17 @@ export class LRUCache<K extends {}, V extends {}> {
     return e !== Infinity && e < this.#clock()
   }
 
-  #setTTL(i: number, ttl: number) {
+  // now: a fresh reading, unless ttl is 0
+  #setTTL(i: number, ttl: number, now: number) {
     if (!this.#exp) this.#initTTL()
-    const exp = ttl === 0 ? Infinity : this.#clock() + ttl
+    const exp = ttl === 0 ? Infinity : now + ttl
     this.#exp![i] = exp
-    if (this.#buckets && exp !== Infinity) this.#arm(i, exp, ttl)
+    if (this.#buckets && exp !== Infinity) this.#arm(i, exp, ttl, now)
   }
 
   // List slot i in the bucket whose span holds exp. A slot listed in an earlier bucket stays there.
-  #arm(i: number, exp: number, ttl: number) {
+  // now is a fresh reading and exp is later.
+  #arm(i: number, exp: number, ttl: number, now: number) {
     const g = span(ttl)
     // at least g: 0 in #due means unlisted
     const t = Math.floor(Math.max(exp, 0) / g) * g + g
@@ -355,9 +381,9 @@ export class LRUCache<K extends {}, V extends {}> {
     due[i] = t
     let b = buckets.get(t)
     if (b === undefined) {
-      // A negative delay prints a warning and one above 2^31-1 fires at once, so both are
-      // clamped; a timer that runs early lists its slots again.
-      const ms = Math.min(Math.max(Math.ceil(t - this.#perf.now()), 0), 0x7fffffff)
+      // A delay above 2^31-1 fires at once, so it is clamped; a timer that runs early lists its
+      // slots again.
+      const ms = Math.min(Math.ceil(t - now), 0x7fffffff)
       buckets.set(t, (b = [unref(setTimeout(LRUCache.#fire, ms, this.#self!, t)), []]))
     }
     pos[i] = b[1].push(i) - 1
@@ -372,18 +398,21 @@ export class LRUCache<K extends {}, V extends {}> {
   // Delete the expired entries of bucket t and list the others again. Every slot is unlisted
   // first, so a dispose callback that sets or deletes cannot change this list.
   #purge(t: number) {
-    const s = this.#buckets!.get(t)![1]
+    const b = this.#buckets!.get(t)
+    // gone if this timer already ran and threw: some timer mocks run it again
+    if (b === undefined) return
+    const s = b[1]
     this.#buckets!.delete(t)
     const due = this.#due!
     for (const i of s) due[i] = 0
-    // the cached clock can lag and list expired slots here again, so it is brought up to date
-    const now = this.#perf.now()
-    if (this.#now !== 0) this.#now = now
+    // after the bucket is gone: if the clock throws, its entries expire when read, or are listed
+    // again when set
+    const now = this.#time()
     for (const i of s) {
       if (this.#vals[i] === undefined) continue
       const exp = this.#exp![i]!
       if (exp === Infinity) continue
-      if (exp >= now) this.#arm(i, exp, exp - now)
+      if (exp >= now) this.#arm(i, exp, exp - now, now)
       else this.#remove(i, this.#keys[i]!, 'expire')
     }
     if (this.#dq) this.#flush()
@@ -415,10 +444,11 @@ export class LRUCache<K extends {}, V extends {}> {
   /** `true` if the key is cached and not expired. Does not change recency. */
   has(k: K): boolean {
     const i = this.#map.get(k)
-    return i !== undefined && (this.#exp === undefined || !this.#expired(i))
+    if (i === undefined) return false
+    return this.#exp === undefined || !this.#expired(i)
   }
 
-  /** Milliseconds left before the entry expires: `Infinity` if it has no TTL, `0` if missing. */
+  /** Milliseconds left before the entry expires: `Infinity` if it has no TTL, `0` if missing or expired. */
   ttlOf(k: K): number {
     const i = this.#map.get(k)
     if (i === undefined) return 0
@@ -449,13 +479,15 @@ export class LRUCache<K extends {}, V extends {}> {
       this.delete(k)
       return this
     }
-    if (ttl !== 0 && !(ttl > 0)) throw new TypeError('ttl must be a non-negative number')
+    if (ttl !== 0 && !(typeof ttl === 'number' && ttl > 0)) throw new TypeError('ttl must be a non-negative number')
     const sizes = this.#sizes
     let size = 0
     if (sizes) {
       size = this.#sizeOf!(v, k)
       if (!(Number.isInteger(size) && size > 0)) throw new TypeError('sizeOf must return a positive integer')
     }
+    // callbacks and the clock come first, so one that throws leaves the cache unchanged
+    const now = ttl === 0 ? 0 : this.#time()
     if (this.#loads) this.#cancel(k)
     let i = this.#map.get(k)
     if (sizes && size > this.maxSize) {
@@ -473,13 +505,13 @@ export class LRUCache<K extends {}, V extends {}> {
           sizes[i] = 0
           this.#fit(size)
         }
-        if (old !== v) this.#dq?.push(old, k, 'set')
+        if (old !== v && this.#dq) this.#queue(old, k, 'set')
       }
       if (sizes) {
         this.#sizes![i] = size
         this.#total += size
       }
-      if (ttl !== 0 || this.#exp) this.#setTTL(i, ttl)
+      if (ttl !== 0 || this.#exp) this.#setTTL(i, ttl, now)
     }
     if (this.#dq) this.#flush()
     return this
@@ -495,7 +527,7 @@ export class LRUCache<K extends {}, V extends {}> {
     }
   }
 
-  /** Delete an entry, and abort its pending `fetch()`. Returns `true` if it was cached. */
+  /** Delete an entry, and abort its pending `fetch()`. Returns `true` if the key was in the cache, even expired. */
   delete(k: K): boolean {
     if (this.#loads) this.#cancel(k)
     const i = this.#map.get(k)
@@ -515,7 +547,7 @@ export class LRUCache<K extends {}, V extends {}> {
     if (this.#dq) {
       if (this.#n !== 0) this.#drain()
       for (let i = this.#head, n = this.#size; n !== 0; n--, i = this.#next[i]!) {
-        this.#dq.push(this.#vals[i], this.#keys[i], 'delete')
+        this.#queue(this.#vals[i], this.#keys[i], 'delete')
       }
     }
     this.#n = 0
@@ -547,11 +579,12 @@ export class LRUCache<K extends {}, V extends {}> {
     if (!loads) throw new TypeError('fetch() requires a fetchMethod')
     let l = loads.get(k)
     if (l === undefined) {
-      l = { ac: new AbortController() } as Load<V>
+      l = { ac: new AbortController() }
       loads.set(k, l)
       l.p = this.#load(k, l, loads)
     }
-    return l.p
+    // a fetch() from fetchMethod for its own key comes before p is set
+    return l.p ?? Promise.resolve(l).then(l => l.p)
   }
 
   async #load(k: K, l: Load<V>, loads: Map<K, Load<V>>): Promise<V | undefined> {
@@ -589,29 +622,35 @@ export class LRUCache<K extends {}, V extends {}> {
 
   // ---- iteration ----
 
-  // Slots from most to least recently used, skipping expired entries. Reads the next slot before
-  // yielding, so the caller may get or delete the entry it holds. Other changes during the walk
-  // may skip or repeat entries, but the walk always ends.
-  *#walk(): Generator<number> {
+  // A function that gives the slots from most to least recently used, skipping expired entries,
+  // then -1. It reads the next slot before giving one, so the caller may get or delete the entry
+  // it holds. Other changes during the walk may skip or repeat entries, but the walk always ends.
+  #walk(): () => number {
     if (this.#n !== 0) this.#drain()
-    for (let i = this.#tail, n = this.#size; n !== 0; n--) {
-      const p = this.#prev[i]!
-      if (this.#vals[i] !== undefined && (this.#exp === undefined || !this.#expired(i))) yield i
-      i = p
+    let i = this.#tail
+    let n = this.#size
+    return () => {
+      while (n !== 0) {
+        n--
+        const s = i
+        i = this.#prev[s]!
+        if (this.#vals[s] !== undefined && (this.#exp === undefined || !this.#expired(s))) return s
+      }
+      return -1
     }
   }
 
   /** Entries from most to least recently used. */
   *entries(): Generator<[K, V]> {
-    for (const i of this.#walk()) yield [this.#keys[i]!, this.#vals[i]!]
+    for (let w = this.#walk(), i: number; (i = w()) !== -1; ) yield [this.#keys[i]!, this.#vals[i]!]
   }
 
   *keys(): Generator<K> {
-    for (const i of this.#walk()) yield this.#keys[i]!
+    for (let w = this.#walk(), i: number; (i = w()) !== -1; ) yield this.#keys[i]!
   }
 
   *values(): Generator<V> {
-    for (const i of this.#walk()) yield this.#vals[i]!
+    for (let w = this.#walk(), i: number; (i = w()) !== -1; ) yield this.#vals[i]!
   }
 
   [Symbol.iterator](): Generator<[K, V]> {

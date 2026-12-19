@@ -77,6 +77,7 @@ test('per-entry ttl, ttl 0 and ttlOf', () => {
   assert.equal(c.get('c'), 3)
   assert.throws(() => c.set('d', 4, -1), /ttl/)
   assert.throws(() => c.set('d', 4, NaN), /ttl/)
+  assert.throws(() => c.set('d', 4, '5' as unknown as number), /ttl/)
   assert.equal(c.has('d'), false)
 })
 
@@ -111,6 +112,10 @@ test('the default clock is read at most once per ms', () => {
       c.set('a', 1)
       for (let i = 0; i < 10; i++) c.get('a')
       assert.equal(reads, 1)
+      // set() reads it every time
+      c.set('b', 1)
+      assert.equal(reads, 2)
+      reads = 1
       t += 200
       assert.equal(c.get('a'), 1)
       mock.timers.tick(1)
@@ -221,7 +226,7 @@ test('autopurge shares one timer among entries that expire in the same span', ()
   })
 })
 
-test('autopurge never sets a negative delay, which prints a warning', () => {
+test('set counts the ttl from the time of the set, even after long synchronous work', () => {
   withTimers(() => {
     const timers = counter('setTimeout')
     let t = 1000
@@ -231,15 +236,50 @@ test('autopurge never sets a negative delay, which prints a warning', () => {
       // caches the clock at 1000; a long synchronous task then moves the time far ahead
       c.set('x', 1)
       t = 5000
-      c.set('a', 1, 5)
+      c.set('a', 1)
+      assert.equal(c.ttlOf('a'), 10)
+      // a negative delay would print a warning
       assert.ok(timers.delays.every(ms => typeof ms === 'number' && ms >= 0), String(timers.delays))
-      mock.timers.tick(0)
-      assert.equal(c.has('a'), false)
-      assert.equal(c.size, 1)
+      t = 5009
+      mock.timers.tick(1)
+      assert.equal(c.get('a'), 1)
+      assert.equal(c.has('x'), false)
+      t = 5011
+      mock.timers.tick(10)
+      assert.equal(c.size, 0)
     } finally {
       restore()
       timers.restore()
     }
+  })
+})
+
+test('a clock that throws leaves the cache unchanged', () => {
+  withTimers(() => {
+    let fail = false
+    const perf = { t: 1000, now: () => (fail ? (fail = false, assert.fail('clock')) : perf.t) }
+    const log: string[] = []
+    const c = new LRUCache<string, number>({ max: 2, ttl: 10, autopurge: true, perf, dispose: (_v, k) => log.push(k) })
+    c.set('a', 1, 100).set('b', 2, 100)
+    fail = true
+    assert.throws(() => c.set('c', 3, 5), /clock/)
+    assert.deepEqual([...c.keys()], ['b', 'a'])
+    assert.deepEqual(log, [])
+    // the slots keep working, in earlier and later buckets
+    c.set('a', 1, 5).set('c', 3, 50)
+    assert.deepEqual(log, ['b'])
+    perf.t += 6
+    mock.timers.tick(6)
+    assert.deepEqual([...c.keys()], ['c'])
+    // a purge whose clock throws leaves its entries to expire when read, or to be listed again
+    perf.t += 50
+    fail = true
+    assert.throws(() => mock.timers.tick(50), /clock/)
+    assert.equal(c.size, 1)
+    c.set('c', 3, 5)
+    perf.t += 6
+    mock.timers.tick(6)
+    assert.equal(c.size, 0)
   })
 })
 

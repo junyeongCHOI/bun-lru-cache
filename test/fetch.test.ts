@@ -21,6 +21,23 @@ test('fetch loads, caches and shares one call per key', async () => {
   assert.equal(calls, 1)
 })
 
+test('a fetch() from fetchMethod for its own key shares the load', async () => {
+  let calls = 0
+  let inner: Promise<number | undefined> | undefined
+  const c = new LRUCache<string, number>({
+    max: 10,
+    fetchMethod: async k => {
+      calls++
+      inner ??= c.fetch(k)
+      await new Promise(r => setTimeout(r, 1))
+      return 42
+    },
+  })
+  assert.equal(await c.fetch('a'), 42)
+  assert.equal(await inner, 42)
+  assert.equal(calls, 1)
+})
+
 test('a sync fetchMethod, and one that throws', async () => {
   let calls = 0
   const c = new LRUCache<string, number>({

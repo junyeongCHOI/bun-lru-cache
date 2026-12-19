@@ -86,22 +86,22 @@ const files = new LRUCache<string, Buffer>({
 | `dispose(value, key, reason)` | Called after an entry leaves the cache. `reason` is `'evict'`, `'expire'`, `'delete'` or `'set'` (replaced). |
 | `fetchMethod(key, signal)` | Loads missing values for `fetch()`. It may return a promise. |
 | `memoMethod(key)` | Computes missing values for `memo()`. |
-| `perf` | Clock for TTLs, an object with `now()` in ms, read on every check. The default, `performance`, is read at most once per ms. |
+| `perf` | Clock for TTLs, an object with `now()` in ms, read on every check. The default, `performance`, is read by every `set()`; other checks reuse a reading until a 1 ms timer runs, so during long synchronous work an expired entry can still be read, as in lru-cache. |
 
 | Method | |
 | --- | --- |
 | `get(key)` | The value, marked most recently used. An expired entry is deleted. |
 | `set(key, value, ttl?)` | Add or replace an entry, most recently used. `ttl` overrides the default. Setting `undefined` deletes the key. |
 | `peek(key)`, `has(key)` | The value, or whether there is one, without changing recency. |
-| `delete(key)` | Delete an entry and abort its pending `fetch()`. Returns `true` if it was cached. |
+| `delete(key)` | Delete an entry and abort its pending `fetch()`. Returns `true` if the key was in the cache, even expired. |
 | `clear()` | Delete every entry and abort every pending `fetch()`. |
 | `fetch(key)` | The cached value, or one loaded with `fetchMethod` and cached. |
 | `memo(key)` | The cached value, or one computed with `memoMethod` and cached. |
 | `ttlOf(key)` | Milliseconds left: `Infinity` without a TTL, `0` if missing or expired. |
 | `keys()`, `values()`, `entries()`, `[Symbol.iterator]` | From most to least recently used, skipping expired entries. |
-| `size`, `calculatedSize`, `max`, `maxSize`, `ttl` | Entry count, total size, and the options. |
+| `size`, `calculatedSize`, `max`, `maxSize`, `ttl` | Entry count (expired entries count until removed), total size, and the options. |
 
-- Keys and values cannot be `undefined` or `null`.
+- The types exclude `undefined` and `null` keys and values. Setting `undefined` deletes the key.
 - `dispose` runs once the operation that removed the entry is done, so it may read or change the
   cache. If it throws, the other `dispose` calls still run, and then the first error is rethrown.
 - A `set()`, `delete()` or `clear()` while a `fetch()` loads that key aborts the load's signal. The
@@ -152,14 +152,14 @@ A `Map` gives the slot number of each key. Slot `i` of every array below belongs
   allocates nothing per entry. Deleted slots go on a free list, and a full cache reuses the slot it
   evicts.
 - Each entry stores its expiry time, so an expiry check is one read and one compare.
-- `set()` without a TTL, on a cache with no sizes, `dispose` or `fetchMethod`, takes a short path
+- On a cache that has used no TTL, sizes, `dispose` or `fetchMethod`, `set()` takes a short path
   that the JIT can inline. Other features run only after a check of one field.
 - Removed entries are queued, and `dispose` runs for each once the operation is done, so a callback
   always sees a consistent cache. Pending fetches live in their own `Map`, so reads never check
   for them.
 - With `autopurge`, entries that expire in the same span share a bucket: one timer and a list of
   slots. A span is the largest power of two up to 1% of the TTL, from 1 ms to 1,024 ms. A 60-second
-  TTL uses 512 ms spans, and TTLs over 102 seconds use 1,024 ms spans. lru-cache keeps one timer
+  TTL uses 512 ms spans, and TTLs of 102.4 seconds or more use 1,024 ms spans. lru-cache keeps one timer
   per entry and replaces it on every `set`.
 - A slot sits in at most one bucket. An expiry that moves earlier moves the slot to the earlier
   bucket, and a bucket left empty clears its timer. Deleting an entry or pushing its expiry later
