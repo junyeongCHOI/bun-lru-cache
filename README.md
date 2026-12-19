@@ -6,7 +6,7 @@ A fast, memory-lean LRU cache for Bun and Node.js, written in TypeScript with no
 It implements the [lru-cache](https://github.com/isaacs/node-lru-cache) v11 API, so existing code
 keeps working after you change the import.
 
-English | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
+English | [한국어](docs/README.ko.md) | [日本語](docs/README.ja.md) | [简体中文](docs/README.zh-CN.md)
 
 - On Bun a `get` hit is 1.7 to 2.1 times as fast as in lru-cache, and a `set` 1.1 to 1.8 times. On
   Node, `get` is up to 1.2 times as fast and `set` up to 1.3 times. Two cases are slower by 0.2 ns
@@ -23,12 +23,12 @@ English | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文]
 ## Install
 
 ```sh
-bun add github:junyeongCHOI/bun-lru-cache
-npm install github:junyeongCHOI/bun-lru-cache
+npm install bun-lru-cache
+bun add bun-lru-cache
 ```
 
-Bun loads the TypeScript source directly. Node 20 and later load the compiled `dist/`, which npm
-builds on install.
+The package holds compiled JavaScript and its type definitions, with no dependencies. It runs on
+Node 20 and later and on Bun 1.2 and later.
 
 ## Usage
 
@@ -230,7 +230,7 @@ names and behavior. The exceptions are listed under [Migrating from lru-cache](#
 
 ### Do I need Bun?
 
-No. It runs on Node 20 and later. On Bun it loads the TypeScript source with no build step.
+No. Node 20 and later and Bun 1.2 and later run the same compiled JavaScript.
 
 ### When should I keep lru-cache?
 

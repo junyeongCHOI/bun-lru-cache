@@ -5,7 +5,7 @@
 bun-lru-cache 是一个用于 Bun 和 Node.js 的 LRU 缓存，速度快、内存占用少，用 TypeScript 编写，没有任何依赖。
 它的 API 与 [lru-cache](https://github.com/isaacs/node-lru-cache) v11 相同，只需修改 import，现有代码即可照常运行。
 
-[English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | 简体中文
+[English](../README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | 简体中文
 
 - 与 lru-cache 相比，`get` 命中在 Bun 上快 1.7 到 2.1 倍，`set` 快 1.1 到 1.8 倍；在 Node 上，`get` 最多
   快 1.2 倍，`set` 最多快 1.3 倍。只有两种情况略慢，差距不超过 0.2 ns：Node 上用字符串键的 `get` 命中，
@@ -20,11 +20,11 @@ bun-lru-cache 是一个用于 Bun 和 Node.js 的 LRU 缓存，速度快、内�
 ## 安装
 
 ```sh
-bun add github:junyeongCHOI/bun-lru-cache
-npm install github:junyeongCHOI/bun-lru-cache
+npm install bun-lru-cache
+bun add bun-lru-cache
 ```
 
-Bun 直接加载 TypeScript 源码。Node 20 及以上版本加载编译后的 `dist/`，由 npm 在安装时构建。
+包内只有编译好的 JavaScript 和类型定义，没有任何依赖。可在 Node 20 及以上版本和 Bun 1.2 及以上版本运行。
 
 ## 用法
 
@@ -214,7 +214,7 @@ npm test  # 先运行 node --test，再运行 bun test
 
 ### 必须使用 Bun 吗？
 
-不需要。它也能在 Node 20 及以上版本运行。在 Bun 上无需构建，直接加载 TypeScript 源码。
+不需要。Node 20 及以上版本和 Bun 1.2 及以上版本运行的是同一份编译好的 JavaScript。
 
 ### 什么情况下应该继续用 lru-cache？
 
@@ -228,4 +228,4 @@ npm test  # 先运行 node --test，再运行 bun test
 
 ## 许可证
 
-[BlueOak-1.0.0](LICENSE.md)。基于 Isaac Z. Schlueter 及贡献者开发的 lru-cache。
+[BlueOak-1.0.0](../LICENSE.md)。基于 Isaac Z. Schlueter 及贡献者开发的 lru-cache。

@@ -6,7 +6,7 @@ bun-lru-cache는 Bun과 Node.js에서 쓰는 LRU 캐시입니다. 빠르고 메�
 TypeScript로 작성했습니다. [lru-cache](https://github.com/isaacs/node-lru-cache) v11과 API가 같아서
 import 경로만 바꾸면 기존 코드를 그대로 쓸 수 있습니다.
 
-[English](README.md) | 한국어 | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
+[English](../README.md) | 한국어 | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
 - `get` 적중은 lru-cache보다 Bun에서 1.7~2.1배, `set`은 1.1~1.8배 빠릅니다. Node에서는 `get`이 최대
   1.2배, `set`이 최대 1.3배 빠릅니다. Node의 문자열 키 `get` 적중과 Bun의 `get` 미스는 0.2 ns 이하로
@@ -24,12 +24,12 @@ import 경로만 바꾸면 기존 코드를 그대로 쓸 수 있습니다.
 ## 설치
 
 ```sh
-bun add github:junyeongCHOI/bun-lru-cache
-npm install github:junyeongCHOI/bun-lru-cache
+npm install bun-lru-cache
+bun add bun-lru-cache
 ```
 
-Bun은 TypeScript 소스를 바로 불러옵니다. Node 20 이상은 컴파일된 `dist/`를 불러오며, 이 파일은
-npm이 설치할 때 빌드합니다.
+패키지에는 컴파일된 JavaScript와 타입 정의만 들어 있고 의존성은 없습니다. Node 20 이상과 Bun 1.2 이상에서
+동작합니다.
 
 ## 사용법
 
@@ -233,7 +233,7 @@ lru-cache v11 기준으로 작성한 코드라면 그렇습니다. 클래스, �
 
 ### Bun이 꼭 있어야 하나요?
 
-아닙니다. Node 20 이상에서도 동작합니다. Bun에서는 빌드 없이 TypeScript 소스를 바로 불러옵니다.
+아닙니다. Node 20 이상과 Bun 1.2 이상에서 같은 컴파일된 JavaScript로 동작합니다.
 
 ### lru-cache를 계속 쓰는 편이 나은 경우는 언제인가요?
 
@@ -249,4 +249,4 @@ Node에서 숫자 항목 1,000,000개를 담은 캐시 기준으로 항목당 �
 
 ## 라이선스
 
-[BlueOak-1.0.0](LICENSE.md). Isaac Z. Schlueter와 기여자들이 만든 lru-cache를 바탕으로 했습니다.
+[BlueOak-1.0.0](../LICENSE.md). Isaac Z. Schlueter와 기여자들이 만든 lru-cache를 바탕으로 했습니다.
