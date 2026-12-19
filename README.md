@@ -2,23 +2,29 @@
 
 [![npm](https://img.shields.io/npm/v/bun-lru-cache)](https://www.npmjs.com/package/bun-lru-cache)
 
-A fast, memory-lean LRU cache for Bun and Node.js, written in TypeScript with no dependencies.
-It implements the [lru-cache](https://github.com/isaacs/node-lru-cache) v11 API, so existing code
-keeps working after you change the import.
+A fast LRU cache for Bun and Node.js, written in TypeScript with no dependencies. It keeps entries
+in exact least-recently-used order, with TTLs, size limits, dispose callbacks and loaders.
 
 English | [한국어](docs/README.ko.md) | [日本語](docs/README.ja.md) | [简体中文](docs/README.zh-CN.md)
 
-- On Bun a `get` hit is 1.7 to 2.1 times as fast as in lru-cache, and a `set` 1.1 to 1.8 times. On
-  Node, `get` is up to 1.2 times as fast and `set` up to 1.3 times. Two cases are slower by 0.2 ns
-  or less: a `get` hit with string keys on Node, and a `get` miss on Bun.
-- With `ttlAutopurge`, entries that expire close together share one timer. A `set` is 2.1 to 2.8
-  times as fast as in lru-cache, and 100,000 entries take 9.6 MB on Node, where lru-cache takes
+> Version 2 has its own, smaller API, built for throughput. Version 1 implements the
+> [lru-cache](https://github.com/isaacs/node-lru-cache) v11 API as a drop-in replacement:
+> `npm install bun-lru-cache@1`.
+
+- On Bun a `get` hit is 2.3 to 3.2 times as fast as in lru-cache, and a `set` 1.3 to 1.9 times. On
+  Node, a `get` hit is 1.1 to 1.5 times as fast and a `set` 1.1 to 1.6 times. The one slower case is a `get`
+  miss on Bun, by 0.2 ns.
+- Large caches stay fast. Past 65,536 entries, hits are applied in batches, and the order stays
+  exact. With 1,000,000 entries a `get` hit is 1.5 times as fast as in lru-cache on Node and 2.3
+  times on Bun. Against version 1 at that size, a mix of hits and misses runs 1.5 times as fast on Node and 1.7
+  times on Bun.
+- With `autopurge`, entries that expire close together share one timer. A `set` is 2.2 to 7.8
+  times as fast as in lru-cache, and 100,000 entries take 8.9 MB on Node, where lru-cache takes
   33.0 MB.
-- An empty cache allocates no per-entry storage. `new LRUCache({ max: 100_000 })` takes 63 ns on
-  Node, where lru-cache takes 3.3 ms. An empty cache with `max: 1_000_000` holds almost no memory,
-  where lru-cache holds 26.7 MB.
-- One source file of about 1,500 lines, types included.
-- Tested side by side with lru-cache on random operations, and unit tests cover every line.
+- An empty cache allocates no per-entry storage. `new LRUCache({ max: 100_000 })` takes 61 ns on
+  Node, where lru-cache takes 3.3 ms.
+- One source file of 620 lines, types included.
+- Tested against a reference LRU on random operations, and unit tests cover every line.
 
 ## Install
 
@@ -38,87 +44,89 @@ import { LRUCache } from 'bun-lru-cache'
 const cache = new LRUCache<string, User>({ max: 500, ttl: 60_000 })
 
 cache.set('a', user)
+cache.set('b', user, 5_000) // a TTL of 5 s for this entry
 cache.get('a') // user; 'a' is now the most recently used
 cache.has('a') // true; recency is unchanged
 cache.peek('a') // user; recency is unchanged
+cache.ttlOf('b') // ms left before 'b' expires
 cache.delete('a')
 ```
 
-Load values on a miss. Concurrent `fetch()` calls for one key share a single request, and with
-`allowStale` the old value is returned while a new one loads.
+Load values on a miss. Concurrent `fetch()` calls for one key share a single call.
 
 ```ts
 const users = new LRUCache<string, User>({
   max: 1_000,
   ttl: 10_000,
-  allowStale: true,
-  fetchMethod: async (id, stale, { signal }) => (await fetch(`/users/${id}`, { signal })).json(),
+  fetchMethod: async (id, signal) => (await fetch(`/users/${id}`, { signal })).json(),
 })
 
 await users.fetch('42')
 ```
 
-Limit by total size instead of entry count:
+Limit by total size instead of entry count, and release what leaves the cache:
 
 ```ts
 const files = new LRUCache<string, Buffer>({
   maxSize: 64 * 1024 * 1024,
-  sizeCalculation: buf => buf.length,
+  sizeOf: buf => buf.length,
+  dispose: (buf, path, reason) => console.log(`${path} left: ${reason}`),
 })
 ```
 
-At least one of `max`, `maxSize` or `ttl` is required. Keys and values cannot be `undefined` or
-`null`; setting `undefined` deletes the key.
-
 ## API
 
-The API is the same as lru-cache v11. Its [README](https://github.com/isaacs/node-lru-cache#readme)
-describes each option, and every option has a one-line doc comment in the types.
-
-| | |
+| Option | |
 | --- | --- |
-| Limits | `max`, `maxSize`, `maxEntrySize`, `sizeCalculation` |
-| Time to live | `ttl`, `ttlResolution`, `ttlAutopurge`, `updateAgeOnGet`, `updateAgeOnHas`, `allowStale`, `noDeleteOnStaleGet`, `noUpdateTTL`, `perf` |
-| Callbacks | `dispose`, `disposeAfter`, `noDisposeOnSet`, `onInsert` |
-| Loading | `fetchMethod`, `memoMethod`, `noDeleteOnFetchRejection`, `allowStaleOnFetchRejection`, `allowStaleOnFetchAbort`, `ignoreFetchAbort`, `staleFetchTimeout`, `backgroundFetchSize` |
-| Methods | `get`, `set`, `has`, `peek`, `delete`, `clear`, `pop`, `fetch`, `forceFetch`, `memo`, `info`, `getRemainingTTL`, `purgeStale`, `dump`, `load`, `find`, `forEach`, `rforEach` |
-| Iterators | `entries`, `keys`, `values` (most recent first), `rentries`, `rkeys`, `rvalues`, `[Symbol.iterator]` |
-| Properties | `size`, `calculatedSize`, `max`, `maxSize`, and the options |
+| `max` | Most entries to keep. `max` or `maxSize` is required. |
+| `maxSize` | Most total size of all entries, as `sizeOf` measures them. |
+| `sizeOf(value, key)` | Size of an entry, a positive integer. Required with `maxSize`. |
+| `ttl` | Time to live in ms for entries set without one. `0` (the default) means none. |
+| `autopurge` | Delete entries with timers as they expire, not only once they are read or evicted. |
+| `dispose(value, key, reason)` | Called after an entry leaves the cache. `reason` is `'evict'`, `'expire'`, `'delete'` or `'set'` (replaced). |
+| `fetchMethod(key, signal)` | Loads missing values for `fetch()`. It may return a promise. |
+| `memoMethod(key)` | Computes missing values for `memo()`. |
+| `perf` | Clock for TTLs, an object with `now()` in ms, read on every check. The default, `performance`, is read at most once per ms. |
 
-Most methods take an optional `status` object and fill it in with what happened: hit, miss or
-stale, TTL details, sizes, and the state of a fetch.
+| Method | |
+| --- | --- |
+| `get(key)` | The value, marked most recently used. An expired entry is deleted. |
+| `set(key, value, ttl?)` | Add or replace an entry, most recently used. `ttl` overrides the default. Setting `undefined` deletes the key. |
+| `peek(key)`, `has(key)` | The value, or whether there is one, without changing recency. |
+| `delete(key)` | Delete an entry and abort its pending `fetch()`. Returns `true` if it was cached. |
+| `clear()` | Delete every entry and abort every pending `fetch()`. |
+| `fetch(key)` | The cached value, or one loaded with `fetchMethod` and cached. |
+| `memo(key)` | The cached value, or one computed with `memoMethod` and cached. |
+| `ttlOf(key)` | Milliseconds left: `Infinity` without a TTL, `0` if missing or expired. |
+| `keys()`, `values()`, `entries()`, `[Symbol.iterator]` | From most to least recently used, skipping expired entries. |
+| `size`, `calculatedSize`, `max`, `maxSize`, `ttl` | Entry count, total size, and the options. |
 
-`dispose` runs while the entry is being removed, so it must not change the cache. To set or delete
-entries in response, use `disposeAfter`, which runs once the operation is done.
+- Keys and values cannot be `undefined` or `null`.
+- `dispose` runs once the operation that removed the entry is done, so it may read or change the
+  cache. If it throws, the other `dispose` calls still run, and then the first error is rethrown.
+- A `set()`, `delete()` or `clear()` while a `fetch()` loads that key aborts the load's signal. The
+  load's result is still returned to its callers but not cached. Rejections reach every caller and
+  cache nothing.
+- A loading key is not an entry: it does not count toward `size` and is never evicted.
+- While iterating you may `get()` or `delete()` the current entry. Other changes can make the loop
+  skip or repeat entries, but it always ends.
 
-## Migrating from lru-cache
+## Migrating from lru-cache or version 1
 
-```diff
-- import { LRUCache } from 'lru-cache'
-+ import { LRUCache } from 'bun-lru-cache'
-```
+| lru-cache, bun-lru-cache 1.x | bun-lru-cache 2 |
+| --- | --- |
+| `set(k, v, { ttl })` | `set(k, v, ttl)` |
+| `sizeCalculation`, `maxEntrySize` | `sizeOf`; an entry larger than `maxSize` is not stored |
+| `ttlAutopurge` | `autopurge` |
+| `getRemainingTTL(k)` | `ttlOf(k)`, which gives `0` for an expired entry |
+| `fetchMethod(k, stale, { signal, options, context })` | `fetchMethod(k, signal)` |
+| `dispose`, `disposeAfter` | `dispose`, which runs after the operation like `disposeAfter` |
+| `ttl` alone as the limit | `max` or `maxSize` is required |
 
-Differences:
-
-- No `diagnostics_channel` metrics or tracing, and no `unsafeExposeInternals`.
-- Status objects leave out `op`, `key`, `cache`, `context`, `trace` and `delete`, and include
-  `value` only for `set()`.
-- If `dispose`, `disposeAfter` or `onInsert` throws, the operation still finishes and every other
-  callback still runs; then the first error is rethrown. In lru-cache the cache can be left
-  inconsistent, with a wrong `calculatedSize` or disposed values still stored.
-- With `ttlAutopurge`, pending timers do not keep a dropped cache in memory. In lru-cache the cache
-  and its entries stay until the last timer fires, up to `ttl` later.
-- With `ttlAutopurge`, an entry is deleted at most 1% of its TTL after it expires (1 ms for TTLs
-  under 100 ms, and never more than 1,024 ms). lru-cache deletes it about 1 ms after. Reads never
-  return an expired entry, but until it is deleted it counts toward `size` and `dispose` waits.
-- With `ttlAutopurge`, entries set with `start` or restored by `load()` are purged when they
-  expire. lru-cache waits a full `ttl` from the time they were added.
-- With `ttlAutopurge`, a `fetch()` still running when its entry expires is not aborted. A new value
-  gets a new TTL, and a stale value kept after a failed fetch is deleted within the next span.
-  lru-cache deletes the entry and aborts the fetch.
-- An entry whose TTL starts at time `0` on the `perf` clock expires; lru-cache treats it as having
-  no TTL. `dump()` gives `ttl: 0` for entries without a TTL, where lru-cache can give
-  `ttl: undefined, start: NaN`.
+Removed: `allowStale` and the other options for stale values and fetches, `updateAgeOnGet`, `updateAgeOnHas`,
+`noUpdateTTL`, `noDisposeOnSet`, `onInsert`, `ttlResolution`, per-call option objects and `status`,
+`forceFetch`, `info`, `dump`, `load`, `pop`, `find`, `forEach`, `purgeStale` and the reverse
+iterators. An expired entry is deleted when read, and `fetch()` then loads it again.
 
 ## How it works
 
@@ -127,32 +135,29 @@ A `Map` gives the slot number of each key. Slot `i` of every array below belongs
 | Array | Type | Holds | Created |
 | --- | --- | --- | --- |
 | `keys`, `vals` | `Array` | key and value | always |
-| `prev`, `next` | `Uint16Array` or `Uint32Array` | neighbor slots in recency order | always |
-| `exp`, `ttls` | `Float64Array` | expiry time and TTL | when a TTL is first used |
-| `sizes` | `Float64Array` | entry size | with `maxSize` or `maxEntrySize` |
-| `due`, `pos` | `Float64Array`, `Uint16Array` or `Uint32Array` | purge bucket, and place in its list | with `ttlAutopurge` |
+| `prev`, `next` | `Uint16Array`, then `Uint32Array` past 65,536 slots | neighbor slots in recency order | always |
+| `exp` | `Float64Array` | expiry time | when a TTL is first used |
+| `sizes` | `Float64Array` | entry size | with `maxSize` |
+| `due`, `pos` | `Float64Array`, and the type of `prev` | purge bucket, and place in its list | with `autopurge` |
 
 - `prev` and `next` form a doubly linked list from the least recently used entry (head) to the
   most recent (tail). Marking an entry as used rewrites a few integers and allocates nothing.
+- Up to 65,536 slots, a hit moves its entry to the tail at once. Past that, the list no longer fits
+  in CPU cache, and each move waits on reads from memory. Hits are then recorded in a buffer of
+  128 and applied in order before anything that reads the order or frees a slot: eviction,
+  `delete()` and iteration. A new entry made while hits are pending is recorded too. Moving entries
+  in the order of their hits gives the same list as moving each one at once, so the order stays
+  exact, and a batch runs as one tight loop in which the CPU can overlap the reads of several moves.
 - Storage grows on demand. The arrays start at 16 slots and double up to `max`, so the constructor
-  allocates nothing per entry. lru-cache allocates every array at full `max` length.
-- Deleted slots go on a free list and are reused. A full cache reuses the slot it evicts.
-- Each entry stores its expiry time instead of its start time, so a staleness check is one read
-  and one compare. The clock is read at most once per `ttlResolution` (1 ms by default).
-- `get()` without options takes a short path that the JIT can inline: one map lookup, one expiry
-  compare, one relink. Status reports, stale values and pending fetches are handled elsewhere.
-  `set()` without options takes a similar path when the cache uses no sizes, callbacks or
-  `fetchMethod`. A `fetch()` or `memo()` hit returns before the remaining options are read.
-- Steps for optional features (sizes, timers, callbacks, pending fetches) run only after a flag
-  check. V8 limits how much code it inlines into one function, and a call that does nothing still
-  counts against that limit, which can leave the relink itself out of line.
-- A pending `fetch()` sits in the value slot as one small object holding the promise, its
-  `AbortController` and the stale value. Iterators, `peek()` and `has()` skip it.
-- Iterators walk the linked list in place. They track visited entries only if the cache is
-  reordered during the loop.
-- Calls without an options object share one default object made with `Object.freeze`, and the
-  `disposeAfter` queue is a single reused array, so neither allocates.
-- With `ttlAutopurge`, entries that expire in the same span share a bucket: one timer and a list of
+  allocates nothing per entry. Deleted slots go on a free list, and a full cache reuses the slot it
+  evicts.
+- Each entry stores its expiry time, so an expiry check is one read and one compare.
+- `set()` without a TTL, on a cache with no sizes, `dispose` or `fetchMethod`, takes a short path
+  that the JIT can inline. Other features run only after a check of one field.
+- Removed entries are queued, and `dispose` runs for each once the operation is done, so a callback
+  always sees a consistent cache. Pending fetches live in their own `Map`, so reads never check
+  for them.
+- With `autopurge`, entries that expire in the same span share a bucket: one timer and a list of
   slots. A span is the largest power of two up to 1% of the TTL, from 1 ms to 1,024 ms. A 60-second
   TTL uses 512 ms spans, and TTLs over 102 seconds use 1,024 ms spans. lru-cache keeps one timer
   per entry and replaces it on every `set`.
@@ -160,36 +165,34 @@ A `Map` gives the slot number of each key. Slot `i` of every array below belongs
   bucket, and a bucket left empty clears its timer. Deleting an entry or pushing its expiry later
   changes nothing: when the bucket runs, it skips the empty slot or lists the entry again.
 - Autopurge timers are unref'd, so they never keep the process running, and they reach the cache
-  through a `WeakRef`.
-
-A full cache uses 1 to 5% more memory than lru-cache, because the key and value arrays grow by
-appending instead of being preallocated. Preallocating very large arrays can push JavaScriptCore,
-Bun's engine, into a slower array mode.
+  through a `WeakRef`, so they never keep a dropped cache in memory.
 
 ## Benchmarks
 
-Apple M5, Node 22.21.1, Bun 1.4.5, measured with [mitata](https://github.com/evanwashere/mitata).
-Each cache holds 10,000 entries, and each cell is a separate process running one library and one
-scenario. Values are the mean time per operation, the lowest of three runs; lower is better.
+Apple M5, Node 22.21.1, Bun 1.4.5, measured with [mitata](https://github.com/evanwashere/mitata). Each cache
+holds 10,000 entries unless the row says otherwise, and each cell is a separate process running
+one library and one scenario. Values are the mean time per operation, the lowest of two or three
+runs; lower is better. Other work was running on the machine, so differences under 10% can be
+noise.
 
 | Operation | Node: lru-cache | Node: this | Bun: lru-cache | Bun: this |
 | --- | ---: | ---: | ---: | ---: |
-| `get` hit | 19.3 ns | 18.0 ns | 10.6 ns | 5.5 ns |
-| `get` hit, string keys | 23.1 ns | 23.2 ns | 17.6 ns | 10.6 ns |
-| `get` miss | 9.1 ns | 8.2 ns | 1.1 ns | 1.3 ns |
-| `set`, evicting | 52.6 ns | 46.3 ns | 32.7 ns | 25.9 ns |
-| `set`, existing key | 25.8 ns | 19.6 ns | 16.3 ns | 9.1 ns |
-| `get`, `set` on a miss (80% hits) | 33.2 ns | 33.1 ns | 21.6 ns | 17.9 ns |
-| `delete` then `set` | 77.6 ns | 64.2 ns | 52.4 ns | 45.5 ns |
-| `get` hit, with `ttl` | 24.2 ns | 19.7 ns | 14.3 ns | 6.9 ns |
-| `set` evicting, with `ttl` | 61.7 ns | 57.2 ns | 44.5 ns | 41.6 ns |
-| `set` evicting, with `ttlAutopurge` | 128.7 ns | 61.2 ns | 119.3 ns | 52.4 ns |
-| `set`, existing key, with `ttlAutopurge` | 107.2 ns | 39.4 ns | 122.6 ns | 43.7 ns |
-| `set` evicting, with `maxSize` | 58.7 ns | 55.1 ns | 36.5 ns | 28.5 ns |
-| `keys()` over all entries | 373 µs | 176 µs | 164 µs | 89 µs |
-| `new LRUCache({ max: 100_000 })` | 3.31 ms | 63 ns | 214 µs | 38 ns |
-
-Differences of a few percent are within run-to-run noise.
+| `get` hit | 19.3 ns | 15.6 ns | 10.5 ns | 3.3 ns |
+| `get` hit, string keys | 23.1 ns | 21.8 ns | 17.6 ns | 7.3 ns |
+| `get` miss | 10.1 ns | 4.4 ns | 1.1 ns | 1.3 ns |
+| `set`, evicting | 52.9 ns | 49.8 ns | 33.0 ns | 24.9 ns |
+| `set`, existing key | 26.4 ns | 16.8 ns | 16.4 ns | 8.6 ns |
+| `get`, `set` on a miss (80% hits) | 33.2 ns | 29.8 ns | 21.6 ns | 17.3 ns |
+| `delete` then `set` | 78.9 ns | 61.5 ns | 53.5 ns | 40.6 ns |
+| `get` hit, with `ttl` | 24.3 ns | 19.0 ns | 14.3 ns | 6.2 ns |
+| `set` evicting, with `ttl` | 60.4 ns | 53.4 ns | 44.8 ns | 28.4 ns |
+| `set` evicting, with `autopurge` | 124.6 ns | 57.9 ns | 118.8 ns | 32.1 ns |
+| `set`, existing key, with `autopurge` | 112.5 ns | 29.3 ns | 124.6 ns | 16.1 ns |
+| `set` evicting, with `maxSize` | 60.4 ns | 53.9 ns | 36.9 ns | 28.2 ns |
+| `keys()` over all entries | 371 µs | 185 µs | 164 µs | 105 µs |
+| `new LRUCache({ max: 100_000 })` | 3.30 ms | 61.2 ns | 242 µs | 41.5 ns |
+| `get` hit, 1,000,000 entries | 79.1 ns | 54.0 ns | 51.2 ns | 22.3 ns |
+| `get`, `set` on a miss, 1,000,000 entries | 57.1 ns | 40.5 ns | 46.6 ns | 19.7 ns |
 
 Memory held by the cache, heap plus typed-array buffers:
 
@@ -197,10 +200,14 @@ Memory held by the cache, heap plus typed-array buffers:
 | --- | ---: | ---: | ---: | ---: |
 | Empty, `max: 1_000_000` | 26.7 MB | ~0 | 26.7 MB | ~0 |
 | 100,000 entries, `max: 1_000_000` | 30.3 MB | 6.3 MB | 33.4 MB | 9.6 MB |
-| 10,000 caches of 10 entries, `max: 100` | 37.9 MB | 17.5 MB | 38.9 MB | 18.6 MB |
+| 10,000 caches of 10 entries, `max: 100` | 37.9 MB | 16.4 MB | 38.9 MB | 17.4 MB |
 | 1,000,000 entries (full) | 54.8 MB | 55.6 MB | 78.9 MB | 82.4 MB |
-| 1,000,000 entries with `ttl` | 70.0 MB | 70.9 MB | 94.1 MB | 97.7 MB |
-| 100,000 entries with `ttl` and `ttlAutopurge` | 33.0 MB | 9.6 MB | 27.7 MB | 13.1 MB |
+| 1,000,000 entries with `ttl` | 70.0 MB | 63.2 MB | 94.1 MB | 90.1 MB |
+| 100,000 entries with `ttl` and `autopurge` | 33.0 MB | 8.9 MB | 27.7 MB | 12.3 MB |
+
+A full cache without a TTL uses 1 to 5% more memory than lru-cache, because the key and value
+arrays grow by appending instead of being preallocated. Preallocating very large arrays can push
+JavaScriptCore, Bun's engine, into a slower array mode.
 
 To reproduce:
 
@@ -215,34 +222,36 @@ IMPL=this node bench/index.ts "get hit"  # one library and one scenario, as in t
 npm test  # node --test, then bun test
 ```
 
-- Two differential tests run the same random operations, with random options, on this library and
-  on lru-cache, and compare return values, status objects, callback calls, order and sizes after
-  every step. One covers the synchronous API; the other covers `fetch()`, `memo()` and aborts.
-- Unit tests cover 100% of the lines and 99.8% of the branches in `src/index.ts`.
+- Random operations run on the cache and on a reference LRU, a `Map` kept in recency order, and the
+  results, sizes and order are compared. They run on caches below and above 65,536 entries, so
+  both the direct and the batched paths are checked.
+- Unit tests cover 100% of the lines and 99.6% of the branches in `src/index.ts`.
 - Every test runs on both Node and Bun.
 
 ## FAQ
 
-### Is it a drop-in replacement for lru-cache?
+### Should I use version 1 or 2?
 
-For code written against lru-cache v11, yes. The class, options, methods and types have the same
-names and behavior. The exceptions are listed under [Migrating from lru-cache](#migrating-from-lru-cache).
+Version 1 if your code uses the lru-cache API and you want to keep it. Version 2 if you can adopt
+its API: it has the same core, is faster on large caches, and its source is 620 lines, where
+version 1 has 1,562.
+
+### Is the order still exact when hits are batched?
+
+Yes. A batch moves entries in the order of their hits, and it runs before eviction, `delete()` or
+iteration, so every result that depends on the order matches a cache that moves entries at once.
+The tests compare both against a reference LRU.
 
 ### Do I need Bun?
 
 No. Node 20 and later and Bun 1.2 and later run the same compiled JavaScript.
 
-### When should I keep lru-cache?
-
-When you depend on its `diagnostics_channel` tracing, `unsafeExposeInternals`, or the status
-fields listed above.
-
 ### How much memory does an entry take?
 
-About 58 bytes on Node for a cache of 1,000,000 numeric entries, and about 74 bytes with a TTL.
-`ttlAutopurge` adds about 20 bytes per entry, where lru-cache adds 170 to 250 bytes for the timer
-each entry gets. A cache that is not full holds memory only for the slots it has grown to.
-With a `max` of 65,536 or less, slot numbers are stored in 16 bits, which saves 8 bytes per entry.
+About 58 bytes on Node for a cache of 1,000,000 numeric entries, and about 66 bytes with a TTL.
+`autopurge` adds about 20 bytes per entry, where lru-cache adds 170 to 250 bytes for the timer
+each entry gets. A cache that is not full holds memory only for the slots it has grown to. Up to
+65,536 slots, slot numbers take 16 bits, which saves 8 bytes per entry.
 
 ## License
 

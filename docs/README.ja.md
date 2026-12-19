@@ -2,23 +2,30 @@
 
 [![npm](https://img.shields.io/npm/v/bun-lru-cache)](https://www.npmjs.com/package/bun-lru-cache)
 
-bun-lru-cache は Bun と Node.js 向けの LRU キャッシュです。高速でメモリ使用量が少なく、依存パッケージなしの
-TypeScript で書かれています。[lru-cache](https://github.com/isaacs/node-lru-cache) v11 と同じ API なので、
-import 先を変えるだけで既存のコードがそのまま動きます。
+bun-lru-cache は Bun と Node.js 向けの高速な LRU キャッシュです。依存パッケージなしの TypeScript で
+書かれています。エントリを最も古く使った順に正確に管理し、TTL、サイズ制限、dispose コールバック、
+値の読み込みに対応しています。
 
 [English](../README.md) | [한국어](README.ko.md) | 日本語 | [简体中文](README.zh-CN.md)
 
-- `get` のヒットは lru-cache と比べて Bun で 1.7〜2.1 倍、`set` は 1.1〜1.8 倍速くなります。Node では
-  `get` が最大 1.2 倍、`set` が最大 1.3 倍速くなります。Node の文字列キーでの `get` ヒットと Bun の `get`
-  ミスの 2 つは、0.2 ns 以下の差でわずかに遅くなります。
-- `ttlAutopurge` を使うと、近い時刻に期限が来るエントリは 1 つのタイマーを共有します。`set` は lru-cache
-  より 2.1〜2.8 倍速く、Node で 100,000 エントリを入れると lru-cache は 33.0 MB、このライブラリは
-  9.6 MB を使います。
-- 空のキャッシュはエントリ用の領域を確保しません。Node で `new LRUCache({ max: 100_000 })` は 63 ns、
-  lru-cache は 3.3 ms かかります。`max: 1_000_000` の空のキャッシュはメモリをほとんど使いませんが、
-  lru-cache は 26.7 MB を使います。
-- ソースは型定義込みで約 1,500 行のファイル 1 つです。
-- ランダムな操作を lru-cache と並べて実行して結果を比較し、単体テストはすべての行を実行します。
+> バージョン 2 はスループットのために設計した、独自の小さな API を持ちます。バージョン 1 は
+> [lru-cache](https://github.com/isaacs/node-lru-cache) v11 と同じ API で、import 先を変えるだけで
+> 置き換えられます。バージョン 1 は `npm install bun-lru-cache@1` でインストールできます。
+
+- Bun では `get` のヒットが lru-cache の 2.3〜3.2 倍、`set` が 1.3〜1.9 倍速くなります。Node では
+  `get` のヒットが 1.1〜1.5 倍、`set` が 1.1〜1.6 倍速くなります。遅くなるのは Bun の `get` ミスだけで、差は
+  0.2 ns です。
+- 大きなキャッシュでも速く動きます。エントリが 65,536 を超えるとヒットをまとめて反映しますが、順序は
+  正確に保たれます。1,000,000 エントリでの `get` ヒットは lru-cache より Node で 1.5 倍、Bun で 2.3 倍
+  速くなります。同じ規模でバージョン 1 と比べると、ヒットとミスが混ざった負荷が Node で 1.5 倍、Bun で 1.7 倍
+  速くなります。
+- `autopurge` を使うと、近い時刻に期限が来るエントリは 1 つのタイマーを共有します。`set` は lru-cache
+  より 2.2〜7.8 倍速く、Node で 100,000 エントリを入れると lru-cache は 33.0 MB、このライブラリは
+  8.9 MB を使います。
+- 空のキャッシュはエントリ用の領域を確保しません。Node で `new LRUCache({ max: 100_000 })` は 61 ns、
+  lru-cache は 3.3 ms かかります。
+- ソースは型定義込みで 620 行のファイル 1 つです。
+- ランダムな操作の結果を参照用の LRU と比べるテストがあり、単体テストはすべての行を実行します。
 
 ## インストール
 
@@ -38,88 +45,91 @@ import { LRUCache } from 'bun-lru-cache'
 const cache = new LRUCache<string, User>({ max: 500, ttl: 60_000 })
 
 cache.set('a', user)
-cache.get('a') // user。'a' が最も最近使ったエントリになる
-cache.has('a') // true。使用順は変わらない
-cache.peek('a') // user。使用順は変わらない
+cache.set('b', user, 5_000) // このエントリだけ TTL 5 秒
+cache.get('a') // user。'a' が最も最近使ったエントリになります
+cache.has('a') // true。使用順は変わりません
+cache.peek('a') // user。使用順は変わりません
+cache.ttlOf('b') // 'b' の期限までの残り ms
 cache.delete('a')
 ```
 
-キャッシュにない値は `fetchMethod` で読み込みます。同じキーへの同時の `fetch()` は 1 つのリクエストを
-共有します。`allowStale` を有効にすると、新しい値を読み込む間は古い値を返します。
+キャッシュにない値は `fetchMethod` で読み込みます。同じキーへの同時の `fetch()` は 1 回の呼び出しを
+共有します。
 
 ```ts
 const users = new LRUCache<string, User>({
   max: 1_000,
   ttl: 10_000,
-  allowStale: true,
-  fetchMethod: async (id, stale, { signal }) => (await fetch(`/users/${id}`, { signal })).json(),
+  fetchMethod: async (id, signal) => (await fetch(`/users/${id}`, { signal })).json(),
 })
 
 await users.fetch('42')
 ```
 
-エントリ数の代わりに合計サイズで制限することもできます。
+エントリ数ではなく合計サイズで制限し、キャッシュから外れた値を後始末することもできます。
 
 ```ts
 const files = new LRUCache<string, Buffer>({
   maxSize: 64 * 1024 * 1024,
-  sizeCalculation: buf => buf.length,
+  sizeOf: buf => buf.length,
+  dispose: (buf, path, reason) => console.log(`${path} を削除: ${reason}`),
 })
 ```
 
-`max`、`maxSize`、`ttl` のうち少なくとも 1 つが必要です。キーと値に `undefined` と `null` は使えません。
-値に `undefined` を設定すると、そのキーは削除されます。
-
 ## API
 
-API は lru-cache v11 と同じです。各オプションの詳しい説明は lru-cache の
-[README](https://github.com/isaacs/node-lru-cache#readme) にあり、型定義にもオプションごとに 1 行の
-説明があります。
-
-| | |
+| オプション | |
 | --- | --- |
-| 上限 | `max`, `maxSize`, `maxEntrySize`, `sizeCalculation` |
-| 有効期限 (TTL) | `ttl`, `ttlResolution`, `ttlAutopurge`, `updateAgeOnGet`, `updateAgeOnHas`, `allowStale`, `noDeleteOnStaleGet`, `noUpdateTTL`, `perf` |
-| コールバック | `dispose`, `disposeAfter`, `noDisposeOnSet`, `onInsert` |
-| 値の読み込み | `fetchMethod`, `memoMethod`, `noDeleteOnFetchRejection`, `allowStaleOnFetchRejection`, `allowStaleOnFetchAbort`, `ignoreFetchAbort`, `staleFetchTimeout`, `backgroundFetchSize` |
-| メソッド | `get`, `set`, `has`, `peek`, `delete`, `clear`, `pop`, `fetch`, `forceFetch`, `memo`, `info`, `getRemainingTTL`, `purgeStale`, `dump`, `load`, `find`, `forEach`, `rforEach` |
-| イテレータ | `entries`, `keys`, `values` (最近使った順), `rentries`, `rkeys`, `rvalues`, `[Symbol.iterator]` |
-| プロパティ | `size`, `calculatedSize`, `max`, `maxSize` と各オプション |
+| `max` | 保持するエントリの最大数です。`max` と `maxSize` のどちらかは必須です。 |
+| `maxSize` | 全エントリのサイズの合計の上限です。サイズは `sizeOf` で測ります。 |
+| `sizeOf(value, key)` | エントリのサイズを正の整数で返します。`maxSize` を使うときは必須です。 |
+| `ttl` | TTL を指定せずに入れたエントリの有効時間 (ms) です。既定値 `0` は TTL なしを表します。 |
+| `autopurge` | 読み込みや追い出しのときだけでなく、期限が来た時点でタイマーによって削除します。 |
+| `dispose(value, key, reason)` | エントリがキャッシュから外れた後に呼ばれます。`reason` は `'evict'`、`'expire'`、`'delete'`、`'set'` (別の値で置き換え) のいずれかです。 |
+| `fetchMethod(key, signal)` | `fetch()` がキャッシュにない値を読み込むときに使います。Promise を返しても構いません。 |
+| `memoMethod(key)` | `memo()` がキャッシュにない値を計算するときに使います。 |
+| `perf` | TTL に使う時計です。ms 単位の `now()` を持つオブジェクトで、確認のたびに読みます。既定の `performance` は 1 ms に最大 1 回だけ読みます。 |
 
-ほとんどのメソッドは省略可能な `status` オブジェクトを受け取り、処理の結果を書き込みます。ヒット、ミス、
-期限切れ、TTL の情報、サイズ、fetch の状態が入ります。
+| メソッド | |
+| --- | --- |
+| `get(key)` | 値を返し、最も最近使ったエントリにします。期限切れのエントリは削除します。 |
+| `set(key, value, ttl?)` | エントリを追加または置き換え、最も最近使ったエントリにします。`ttl` を渡すと既定値の代わりに使います。`undefined` を入れるとキーを削除します。 |
+| `peek(key)`, `has(key)` | 使用順を変えずに、値またはその有無を返します。 |
+| `delete(key)` | エントリを削除し、そのキーの読み込み中の `fetch()` を中止します。エントリがあれば `true` を返します。 |
+| `clear()` | すべてのエントリを削除し、読み込み中の `fetch()` をすべて中止します。 |
+| `fetch(key)` | キャッシュの値を返します。なければ `fetchMethod` で読み込み、キャッシュに入れて返します。 |
+| `memo(key)` | キャッシュの値を返します。なければ `memoMethod` で計算し、キャッシュに入れて返します。 |
+| `ttlOf(key)` | 期限までの残り ms です。TTL がなければ `Infinity`、エントリがないか期限切れなら `0` です。 |
+| `keys()`, `values()`, `entries()`, `[Symbol.iterator]` | 最も最近使ったエントリから順に返し、期限切れのエントリは飛ばします。 |
+| `size`, `calculatedSize`, `max`, `maxSize`, `ttl` | エントリ数、合計サイズ、各オプションの値です。 |
 
-`dispose` はエントリを削除している途中で呼ばれるため、その中でキャッシュを変更してはいけません。
-エントリの削除に合わせてキャッシュを変更するときは、処理の完了後に呼ばれる `disposeAfter` を使います。
+- キーと値に `undefined` と `null` は使えません。
+- `dispose` はエントリを取り除いた操作が終わってから呼ばれるため、コールバックの中でキャッシュを読んだり
+  変更したりできます。例外を投げても残りの `dispose` はすべて実行され、その後で最初の例外を投げ直します。
+- `fetch()` があるキーを読み込んでいる間にそのキーへ `set()`、`delete()`、`clear()` を呼ぶと、読み込みの
+  signal が中止されます。読み込んだ結果は呼び出し元にそのまま返りますが、キャッシュには入りません。
+  失敗した場合は待っていたすべての呼び出しが同じ例外を受け取り、キャッシュには何も残りません。
+- 読み込み中のキーはエントリではありません。`size` に数えず、追い出されることもありません。
+- 反復の途中で、現在のエントリに `get()` や `delete()` を呼んでも構いません。ほかの変更をすると
+  エントリを飛ばしたり 2 回返したりすることがありますが、反復は必ず終わります。
 
-## lru-cache からの移行
+## lru-cache やバージョン 1 からの移行
 
-```diff
-- import { LRUCache } from 'lru-cache'
-+ import { LRUCache } from 'bun-lru-cache'
-```
+| lru-cache、bun-lru-cache 1.x | bun-lru-cache 2 |
+| --- | --- |
+| `set(k, v, { ttl })` | `set(k, v, ttl)` |
+| `sizeCalculation`, `maxEntrySize` | `sizeOf`。`maxSize` より大きいエントリは保存しません |
+| `ttlAutopurge` | `autopurge` |
+| `getRemainingTTL(k)` | `ttlOf(k)`。期限切れのエントリには `0` を返します |
+| `fetchMethod(k, stale, { signal, options, context })` | `fetchMethod(k, signal)` |
+| `dispose`, `disposeAfter` | `dispose`。`disposeAfter` と同じく操作の後に実行します |
+| `ttl` だけでサイズを制限 | `max` か `maxSize` が必須です |
 
-違いは次のとおりです。
-
-- `diagnostics_channel` によるメトリクスとトレース、`unsafeExposeInternals` はありません。
-- `status` オブジェクトには `op`、`key`、`cache`、`context`、`trace`、`delete` がなく、`value` は
-  `set()` のときだけ入ります。
-- `dispose`、`disposeAfter`、`onInsert` が例外を投げても処理は最後まで進み、ほかのコールバックもすべて
-  呼ばれます。そのあと最初の例外を投げ直します。lru-cache ではこのとき `calculatedSize` がずれたり、
-  dispose 済みの値がキャッシュに残ったりすることがあります。
-- `ttlAutopurge` を使っていても、待機中のタイマーが不要になったキャッシュをメモリに残すことはありません。
-  lru-cache では最後のタイマーが動くまで、最大で `ttl` の間、キャッシュとエントリがメモリに残ります。
-- `ttlAutopurge` を使うと、エントリは期限切れから TTL の 1% 以内に削除されます。TTL が 100 ms 未満なら
-  1 ms 以内で、どの場合も 1,024 ms を超えません。lru-cache は約 1 ms 後に削除します。期限切れのエントリを
-  読み出しで返すことはありませんが、削除されるまでは `size` に含まれ、`dispose` もそれまで呼ばれません。
-- `ttlAutopurge` を使うとき、`start` を指定して追加したエントリや `load()` で復元したエントリは期限の
-  時刻に削除されます。lru-cache は追加した時点から `ttl` がすべて経過するまで削除しません。
-- `ttlAutopurge` を使うとき、エントリの期限が切れても実行中の `fetch()` は中断しません。新しく取得した
-  値には新しい TTL が付き、fetch が失敗して古い値が残った場合は次の区間内に削除します。lru-cache は
-  エントリを削除して fetch を中断します。
-- `perf` の時計で時刻 `0` に TTL が始まったエントリも期限切れになります。lru-cache はこのエントリを
-  TTL なしとして扱います。`dump()` は TTL のないエントリに `ttl: 0` を返しますが、lru-cache は
-  `ttl: undefined, start: NaN` を返すことがあります。
+なくなった機能: `allowStale` をはじめとする期限切れの値と fetch に関するオプション、`updateAgeOnGet`、
+`updateAgeOnHas`、`noUpdateTTL`、`noDisposeOnSet`、`onInsert`、`ttlResolution`、呼び出しごとの
+オプションオブジェクトと `status`、`forceFetch`、`info`、`dump`、`load`、`pop`、`find`、`forEach`、
+`purgeStale`、逆順のイテレーター。期限切れのエントリは読んだときに削除され、その後 `fetch()` が値を
+読み込み直します。
 
 ## 仕組み
 
@@ -129,126 +139,124 @@ API は lru-cache v11 と同じです。各オプションの詳しい説明は 
 | 配列 | 型 | 内容 | 作成されるとき |
 | --- | --- | --- | --- |
 | `keys`, `vals` | `Array` | キーと値 | 常に |
-| `prev`, `next` | `Uint16Array` または `Uint32Array` | 使用順で前後にあるスロット | 常に |
-| `exp`, `ttls` | `Float64Array` | 期限の時刻と TTL | 最初に TTL を使ったとき |
-| `sizes` | `Float64Array` | エントリのサイズ | `maxSize` か `maxEntrySize` を指定したとき |
-| `due`, `pos` | `Float64Array`, `Uint16Array` または `Uint32Array` | 自動削除のバケットと、そのリスト内の位置 | `ttlAutopurge` を有効にしたとき |
+| `prev`, `next` | `Uint16Array`、スロットが 65,536 を超えると `Uint32Array` | 使用順で前後にあるスロット | 常に |
+| `exp` | `Float64Array` | 期限の時刻 | 最初に TTL を使ったとき |
+| `sizes` | `Float64Array` | エントリのサイズ | `maxSize` を指定したとき |
+| `due`, `pos` | `Float64Array`、`prev` と同じ型 | 自動削除のバケットと、そのリスト内の位置 | `autopurge` を有効にしたとき |
 
 - `prev` と `next` は、最も古く使ったエントリ (head) から最も最近使ったエントリ (tail) までをつなぐ
   双方向リストです。エントリを使用済みにする操作は整数をいくつか書き換えるだけで、メモリを確保しません。
+- スロットが 65,536 以下のときは、ヒットのたびにエントリをすぐ tail に移します。それより多いとリストが
+  CPU キャッシュに収まらず、移動のたびにメモリの読み込みを待つことになります。そこでヒットしたスロットを
+  128 個分のバッファに記録しておき、順序を読む操作やスロットを空ける操作 (追い出し、`delete()`、反復) の
+  前に、記録した順にまとめて移します。記録が残っている間に追加したエントリも記録します。ヒットした順に
+  移した結果は、毎回すぐ移した結果と同じなので、順序は正確に保たれます。まとめて移すときは短いループ 1 つで
+  処理するため、CPU が複数の移動のメモリ読み込みを重ねて処理できます。
 - 領域は必要に応じて増えます。配列は 16 スロットから始まり `max` まで 2 倍ずつ大きくなるため、
-  コンストラクタはエントリ用の領域を確保しません。lru-cache はすべての配列を最初から `max` の長さで
-  確保します。
-- 削除されたスロットは空きリストに入り、再利用されます。満杯のキャッシュは追い出したエントリの
-  スロットをそのまま使います。
-- エントリごとに開始時刻ではなく期限の時刻を保存するので、期限切れの判定は 1 回の読み込みと 1 回の比較で
-  済みます。現在時刻は `ttlResolution` (既定は 1 ms) ごとに最大 1 回だけ読みます。
-- オプションなしの `get()` は、JIT がインライン化できる短い経路を通ります。マップの検索、期限の比較、
-  リストのつなぎ替えを 1 回ずつ行うだけです。`status` の記録、期限切れの値、進行中の fetch は別の
-  メソッドで処理します。サイズ計算、コールバック、`fetchMethod` を使わないキャッシュでは、オプションなしの
-  `set()` も同じような短い経路を通ります。`fetch()` と `memo()` はヒットすると、残りのオプションを読む前に
-  値を返します。
-- サイズ、タイマー、コールバック、進行中の fetch といった任意機能の処理は、フラグを確認してから行います。
-  V8 は 1 つの関数にインライン化するコード量に上限を設けており、何もしない呼び出しもその枠を使います。
-  その結果、リストのつなぎ替えのような中心的な処理がインライン化されないことがあります。
-- 進行中の `fetch()` は、値の位置に小さなオブジェクト 1 つとして入ります。このオブジェクトは Promise、
-  `AbortController`、古い値を持ち、イテレータ、`peek()`、`has()` からは見えません。
-- イテレータはリストをコピーせずにたどります。訪問済みのエントリを記録するのは、ループの途中で
-  キャッシュの順序が変わったときだけです。
-- オプションオブジェクトを省略した呼び出しは `Object.freeze` した既定オブジェクト 1 つを共有し、
-  `disposeAfter` の待ち行列は 1 つの配列を使い回します。どちらもメモリを確保しません。
-- `ttlAutopurge` を使うと、同じ区間に期限が来るエントリは 1 つのバケットを共有します。バケットは
-  タイマー 1 つとスロットのリストでできています。区間の長さは TTL の 1% 以下で最大の 2 のべき乗で、
-  1 ms から 1,024 ms の範囲に収めます。TTL が 60 秒なら 512 ms、102 秒を超えるなら 1,024 ms の区間です。
-  lru-cache はエントリごとにタイマーを持ち、`set` のたびに付け直します。
-- 1 つのスロットが入るバケットは 1 つだけです。期限が早まるとスロットを前のバケットに移し、空になった
-  バケットのタイマーは止めます。エントリの削除や期限の延長では何もしません。バケットが動くときに、
-  空のスロットは飛ばし、まだ期限が来ていないエントリはリストに入れ直します。
-- 自動削除のタイマーはプロセスの終了を妨げないよう unref されており、`WeakRef` を通してキャッシュに
-  アクセスします。
-
-満杯のキャッシュは lru-cache より 1〜5% 多くメモリを使います。キーと値の配列を事前に確保せず、追加しながら
-伸ばすためです。とても大きな配列を事前に確保すると、Bun のエンジンである JavaScriptCore が遅い配列モードに
-切り替わることがあります。
+  コンストラクタはエントリ用の領域を確保しません。削除したスロットは空きリストに入れて再利用し、
+  キャッシュがいっぱいなら追い出したエントリのスロットをそのまま使います。
+- エントリごとに期限の時刻を保存するため、期限切れの判定は値を 1 つ読んで 1 回比較するだけです。
+- サイズ制限、`dispose`、`fetchMethod` を使わないキャッシュでは、TTL なしの `set()` が JIT でインライン
+  化できる短い経路を通ります。ほかの機能は、フィールドを 1 つ確認した後でだけ処理します。
+- 取り除いたエントリはキューに入れておき、操作が終わってから `dispose` を呼ぶため、コールバックは常に
+  一貫した状態のキャッシュを見ます。読み込み中の fetch は別の `Map` に置くので、読み取りの経路では
+  それを確認しません。
+- `autopurge` を使うと、同じ区間に期限が来るエントリは 1 つのバケットを共有します。バケットはタイマー
+  1 つとスロットのリストからなります。区間の長さは TTL の 1% 以下で最大の 2 のべき乗で、1 ms から
+  1,024 ms の範囲に収めます。TTL が 60 秒なら 512 ms、102 秒を超えると 1,024 ms の区間を使います。
+  lru-cache はエントリごとにタイマーを 1 つ持ち、`set` のたびに張り直します。
+- スロットが入るバケットは 1 つだけです。期限が早まるとスロットを前のバケットに移し、空になったバケットの
+  タイマーは止めます。エントリの削除や期限の延長では何もしません。バケットの実行時に、空のスロットは
+  飛ばし、まだ期限が来ていないエントリはリストに入れ直します。
+- 自動削除のタイマーは unref してあるので、プロセスの終了を妨げません。また `WeakRef` 経由でキャッシュに
+  アクセスするため、使われなくなったキャッシュをメモリに残しません。
 
 ## ベンチマーク
 
-Apple M5、Node 22.21.1、Bun 1.4.5 で [mitata](https://github.com/evanwashere/mitata) を使って
-測定しました。各キャッシュには 10,000 エントリが入っており、表の各セルは 1 つのライブラリと 1 つの
-シナリオを別プロセスで実行した結果です。値は 1 回の操作の平均時間で、3 回実行したうちの最小値です。小さいほど速いことを示します。
+Apple M5、Node 22.21.1、Bun 1.4.5 で [mitata](https://github.com/evanwashere/mitata) を使って測定しました。特に
+記載がなければ各キャッシュに 10,000 エントリを入れ、表の各セルはライブラリ 1 つとシナリオ 1 つを別
+プロセスで実行した結果です。値は 1 操作あたりの平均時間で、2〜3 回の実行のうち最も低い値です。小さい
+ほど速いことを表します。測定中はほかの処理も動いていたため、10% 以内の差は誤差の可能性があります。
 
-| 操作 | Node: lru-cache | Node: this | Bun: lru-cache | Bun: this |
+| 操作 | Node: lru-cache | Node: このライブラリ | Bun: lru-cache | Bun: このライブラリ |
 | --- | ---: | ---: | ---: | ---: |
-| `get` ヒット | 19.3 ns | 18.0 ns | 10.6 ns | 5.5 ns |
-| `get` ヒット、文字列キー | 23.1 ns | 23.2 ns | 17.6 ns | 10.6 ns |
-| `get` ミス | 9.1 ns | 8.2 ns | 1.1 ns | 1.3 ns |
-| `set`、追い出しあり | 52.6 ns | 46.3 ns | 32.7 ns | 25.9 ns |
-| `set`、既存のキー | 25.8 ns | 19.6 ns | 16.3 ns | 9.1 ns |
-| `get`、ミスなら `set` (ヒット率 80%) | 33.2 ns | 33.1 ns | 21.6 ns | 17.9 ns |
-| `delete` のあと `set` | 77.6 ns | 64.2 ns | 52.4 ns | 45.5 ns |
-| `get` ヒット、`ttl` あり | 24.2 ns | 19.7 ns | 14.3 ns | 6.9 ns |
-| `set` 追い出しあり、`ttl` あり | 61.7 ns | 57.2 ns | 44.5 ns | 41.6 ns |
-| `set` 追い出しあり、`ttlAutopurge` あり | 128.7 ns | 61.2 ns | 119.3 ns | 52.4 ns |
-| `set`、既存のキー、`ttlAutopurge` あり | 107.2 ns | 39.4 ns | 122.6 ns | 43.7 ns |
-| `set` 追い出しあり、`maxSize` あり | 58.7 ns | 55.1 ns | 36.5 ns | 28.5 ns |
-| 全エントリの `keys()` | 373 µs | 176 µs | 164 µs | 89 µs |
-| `new LRUCache({ max: 100_000 })` | 3.31 ms | 63 ns | 214 µs | 38 ns |
+| `get` ヒット | 19.3 ns | 15.6 ns | 10.5 ns | 3.3 ns |
+| `get` ヒット、文字列キー | 23.1 ns | 21.8 ns | 17.6 ns | 7.3 ns |
+| `get` ミス | 10.1 ns | 4.4 ns | 1.1 ns | 1.3 ns |
+| `set`、追い出しあり | 52.9 ns | 49.8 ns | 33.0 ns | 24.9 ns |
+| `set`、既存のキー | 26.4 ns | 16.8 ns | 16.4 ns | 8.6 ns |
+| `get`、ミスなら `set` (ヒット率 80%) | 33.2 ns | 29.8 ns | 21.6 ns | 17.3 ns |
+| `delete` の後に `set` | 78.9 ns | 61.5 ns | 53.5 ns | 40.6 ns |
+| `get` ヒット、`ttl` あり | 24.3 ns | 19.0 ns | 14.3 ns | 6.2 ns |
+| `set` 追い出しあり、`ttl` あり | 60.4 ns | 53.4 ns | 44.8 ns | 28.4 ns |
+| `set` 追い出しあり、`autopurge` あり | 124.6 ns | 57.9 ns | 118.8 ns | 32.1 ns |
+| `set` 既存のキー、`autopurge` あり | 112.5 ns | 29.3 ns | 124.6 ns | 16.1 ns |
+| `set` 追い出しあり、`maxSize` あり | 60.4 ns | 53.9 ns | 36.9 ns | 28.2 ns |
+| `keys()` で全件を反復 | 371 µs | 185 µs | 164 µs | 105 µs |
+| `new LRUCache({ max: 100_000 })` | 3.30 ms | 61.2 ns | 242 µs | 41.5 ns |
+| `get` ヒット、1,000,000 エントリ | 79.1 ns | 54.0 ns | 51.2 ns | 22.3 ns |
+| `get`、ミスなら `set`、1,000,000 エントリ | 57.1 ns | 40.5 ns | 46.6 ns | 19.7 ns |
 
-数パーセントの差は実行ごとのばらつきの範囲です。
+キャッシュが保持するメモリ (ヒープと typed array のバッファの合計) です。
 
-キャッシュが保持するメモリ (ヒープと typed array のバッファの合計) は次のとおりです。
-
-| キャッシュ | Node: lru-cache | Node: this | Bun: lru-cache | Bun: this |
+| キャッシュ | Node: lru-cache | Node: このライブラリ | Bun: lru-cache | Bun: このライブラリ |
 | --- | ---: | ---: | ---: | ---: |
 | 空、`max: 1_000_000` | 26.7 MB | ~0 | 26.7 MB | ~0 |
 | 100,000 エントリ、`max: 1_000_000` | 30.3 MB | 6.3 MB | 33.4 MB | 9.6 MB |
-| 10 エントリのキャッシュ 10,000 個、`max: 100` | 37.9 MB | 17.5 MB | 38.9 MB | 18.6 MB |
+| 10 エントリのキャッシュ 10,000 個、`max: 100` | 37.9 MB | 16.4 MB | 38.9 MB | 17.4 MB |
 | 1,000,000 エントリ (満杯) | 54.8 MB | 55.6 MB | 78.9 MB | 82.4 MB |
-| 1,000,000 エントリ、`ttl` あり | 70.0 MB | 70.9 MB | 94.1 MB | 97.7 MB |
-| 100,000 エントリ、`ttl` と `ttlAutopurge` あり | 33.0 MB | 9.6 MB | 27.7 MB | 13.1 MB |
+| 1,000,000 エントリ、`ttl` あり | 70.0 MB | 63.2 MB | 94.1 MB | 90.1 MB |
+| 100,000 エントリ、`ttl` と `autopurge` あり | 33.0 MB | 8.9 MB | 27.7 MB | 12.3 MB |
 
-再現するには次のコマンドを実行します。
+TTL なしで満杯のキャッシュは lru-cache より 1〜5% 多くメモリを使います。キーと値の配列を事前に確保
+せず、末尾に追加して伸ばすためです。非常に大きな配列を事前に確保すると、Bun のエンジンである
+JavaScriptCore が遅い配列モードに切り替わることがあります。
+
+再現するには次を実行します。
 
 ```sh
-npm run bench                            # 全シナリオと両ライブラリを Node、Bun の順に実行
-IMPL=this node bench/index.ts "get hit"  # 表と同じく 1 ライブラリ、1 シナリオだけを実行
+npm run bench                            # 全シナリオ、両ライブラリ、Node の後に Bun
+IMPL=this node bench/index.ts "get hit"  # 表と同じく、ライブラリ 1 つとシナリオ 1 つだけ
 ```
 
 ## テスト
 
 ```sh
-npm test  # node --test のあと bun test
+npm test  # node --test の後に bun test
 ```
 
-- 2 つの比較テストが、ランダムなオプションで作ったキャッシュに同じランダムな操作をこのライブラリと
-  lru-cache の両方で実行し、各ステップで戻り値、`status` オブジェクト、コールバックの呼び出し、順序、
-  サイズを比較します。1 つは同期 API を、もう 1 つは `fetch()`、`memo()`、中断を対象にしています。
-- 単体テストは `src/index.ts` の行の 100%、分岐の 99.8% を実行します。
+- 同じランダムな操作をこのキャッシュと参照用の LRU (使用順に保った `Map`) に実行し、結果、サイズ、
+  順序を比べます。エントリが 65,536 より少ないキャッシュと多いキャッシュの両方で実行し、すぐ移す経路と
+  まとめて移す経路の両方を確かめます。
+- 単体テストは `src/index.ts` の行の 100%、分岐の 99.6% を実行します。
 - すべてのテストを Node と Bun の両方で実行します。
 
 ## よくある質問
 
-### lru-cache の代わりにそのまま使えますか？
+### バージョン 1 と 2 のどちらを使えばよいですか?
 
-lru-cache v11 向けに書いたコードなら使えます。クラス、オプション、メソッド、型の名前と動作が同じです。
-例外は [lru-cache からの移行](#lru-cache-からの移行) にまとめています。
+lru-cache の API で書いたコードをそのまま使い続けたいならバージョン 1 です。バージョン 2 の API に
+移行できるならバージョン 2 を使ってください。中心の構造は同じですが、大きなキャッシュでより速く、
+ソースはバージョン 1 の 1,562 行から 620 行に減りました。
 
-### Bun は必須ですか？
+### ヒットをまとめて反映しても順序は正確ですか?
+
+正確です。記録したヒットはヒットした順に反映し、追い出し、`delete()`、反復の前に反映します。
+そのため、順序によって変わる結果はすべて、毎回すぐ移すキャッシュと同じになります。テストでは両方の
+経路を参照用の LRU と比べています。
+
+### Bun は必要ですか?
 
 いいえ。Node 20 以降と Bun 1.2 以降で、同じコンパイル済みの JavaScript が動きます。
 
-### lru-cache のままにしたほうがよいのはどんなときですか？
+### 1 エントリあたりのメモリはどれくらいですか?
 
-lru-cache の `diagnostics_channel` によるトレース、`unsafeExposeInternals`、上に挙げた `status` の
-フィールドを使っている場合です。
-
-### 1 エントリあたりのメモリはどれくらいですか？
-
-Node で数値のエントリを 1,000,000 個入れたキャッシュでは 1 エントリあたり約 58 バイト、TTL ありで約
-74 バイトです。`ttlAutopurge` はエントリごとに約 20 バイト増えます。lru-cache はエントリごとにタイマーを
-持つため、170〜250 バイト増えます。満杯でないキャッシュは、それまでに増えたスロットの分だけメモリを使います。
-`max` が 65,536 以下ならスロット番号を 16 ビットで持つため、1 エントリあたり 8 バイト少なくなります。
+Node で数値のエントリを 1,000,000 個入れたキャッシュでは、1 エントリあたり約 58 バイト、TTL ありで
+約 66 バイトです。`autopurge` は 1 エントリあたり約 20 バイト増えます。lru-cache はエントリごとの
+タイマーのために 170〜250 バイト増えます。満杯でないキャッシュは、それまでに増えたスロットの分だけ
+メモリを使います。スロットが 65,536 以下のときはスロット番号を 16 ビットで保存するため、1 エントリ
+あたり 8 バイト少なくなります。
 
 ## ライセンス
 
-[BlueOak-1.0.0](../LICENSE.md)。Isaac Z. Schlueter とコントリビューターによる lru-cache をもとにしています。
+[BlueOak-1.0.0](../LICENSE.md)。Isaac Z. Schlueter と貢献者による lru-cache をもとにしています。
