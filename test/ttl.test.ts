@@ -322,6 +322,91 @@ test('ttlAutopurge purges as soon as a reset age expires', () => {
   }
 })
 
+test('a NaN start never expires', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  const timers = counter('setTimeout')
+  try {
+    const { c, perf } = setup({ ttlAutopurge: true })
+    c.load([['a', { value: 1, ttl: 10, start: NaN }]])
+    c.set('b', 2, { start: NaN })
+    assert.equal(timers.calls, 0)
+    perf.t += 1e6
+    mock.timers.tick(1e6)
+    assert.equal(c.get('a'), 1)
+    assert.equal(c.getRemainingTTL('b'), Infinity)
+    assert.equal(c.info('b')!.ttl, undefined)
+  } finally {
+    timers.restore()
+    mock.timers.reset()
+  }
+})
+
+test('ttlAutopurge checks expiry against the current time, not the cached clock', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  const timers = counter('setTimeout')
+  try {
+    const perf = { t: 1000, now: () => perf.t }
+    const c = new LRUCache<string, number>({ max: 10, ttl: 200, ttlResolution: 500, ttlAutopurge: true, perf })
+    c.set('a', 1)
+    perf.t += 150
+    mock.timers.tick(150)
+    // caches the clock at 1150 for 500 ms
+    c.has('a')
+    const n = timers.calls
+    perf.t += 60
+    mock.timers.tick(60)
+    assert.equal(c.size, 0)
+    assert.equal(timers.calls, n)
+  } finally {
+    timers.restore()
+    mock.timers.reset()
+  }
+})
+
+test('ttlAutopurge does not abort a pending fetch when its entry expires', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const perf = { t: 1000, now: () => perf.t }
+    const settle: { ok: (v: number) => void; fail: (e: Error) => void }[] = []
+    const c = new LRUCache<string, number>({
+      max: 10,
+      ttl: 6400,
+      ttlResolution: 0,
+      ttlAutopurge: true,
+      perf,
+      fetchMethod: () => new Promise<number>((ok, fail) => settle.push({ ok, fail })),
+    })
+    const tick = (ms: number) => {
+      perf.t += ms
+      mock.timers.tick(ms)
+    }
+    // spans are 64 ms: expired, and not purged yet
+    c.set('a', 1)
+    tick(6401)
+    assert.equal(c.size, 1)
+    const p = c.fetch('a')
+    tick(100)
+    settle[0]!.ok(2)
+    assert.equal(await p, 2)
+    assert.equal(c.get('a'), 2)
+    tick(6400 + 128)
+    assert.equal(c.size, 0)
+
+    // a refresh that fails keeps the stale value, which the next span purges
+    c.set('b', 1)
+    tick(6401)
+    const q = c.fetch('b', { allowStaleOnFetchRejection: true })
+    tick(100)
+    settle[1]!.fail(new Error('down'))
+    assert.equal(await q, 1)
+    assert.equal(c.size, 1)
+    tick(64)
+    assert.equal(c.size, 0)
+  } finally {
+    mock.timers.reset()
+  }
+})
+
 test('pending autopurge timers do not keep a dropped cache alive', async () => {
   const bun = (globalThis as { Bun?: { gc: (sync: boolean) => void } }).Bun
   const gc = bun ? () => bun.gc(true) : (setFlagsFromString('--expose-gc'), runInNewContext('gc'))

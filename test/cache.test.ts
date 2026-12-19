@@ -390,3 +390,47 @@ test('a throwing callback still completes the operation, then rethrows', () => {
   assert.throws(() => queue.clear(), /after 1/)
   assert.deepEqual(after, [1, 2])
 })
+
+test('purgeStale and load finish before rethrowing', () => {
+  const perf = clock()
+  let fail = true
+  const dispose = () => {
+    if (fail) {
+      fail = false
+      throw new Error('dispose')
+    }
+  }
+  const c = new LRUCache<string, number>({ max: 10, ttl: 10, ttlResolution: 0, perf, dispose })
+  c.set('a', 1).set('b', 2).set('c', 3)
+  perf.t += 11
+  assert.throws(() => c.purgeStale(), /dispose/)
+  assert.equal(c.size, 0)
+  c.set('a', 1)
+  fail = true
+  assert.throws(() => c.load([['x', { value: 1 }], ['y', { value: 2 }]]), /dispose/)
+  assert.deepEqual(keys(c), ['y', 'x'])
+  const onInsert = (v: number) => {
+    if (v === 1) throw new Error('insert')
+  }
+  const ins = new LRUCache<string, number>({ max: 10, onInsert })
+  assert.throws(() => ins.load([['x', { value: 1 }], ['y', { value: 2 }]]), /insert/)
+  assert.deepEqual(keys(ins), ['y', 'x'])
+})
+
+test('clear ends when dispose reads or sets an entry', () => {
+  for (const touch of ['get', 'set']) {
+    let calls = 0
+    const c: LRUCache<number, number> = new LRUCache<number, number>({
+      max: 10,
+      dispose: (_v, k, r) => {
+        calls++
+        // moves another entry to the tail while clear walks the list
+        if (r === 'delete') touch === 'get' ? c.get((k + 1) % 3) : c.set((k + 1) % 3, (k + 1) % 3)
+      },
+    })
+    c.set(0, 0).set(1, 1).set(2, 2)
+    c.clear()
+    assert.equal(calls, 3)
+    assert.equal(c.size, 0)
+  }
+})

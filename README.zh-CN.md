@@ -105,6 +105,8 @@ API 与 lru-cache v11 相同。各选项的详细说明见 lru-cache 的
   `size`，`dispose` 也会推迟到那时。
 - 使用 `ttlAutopurge` 时，通过 `start` 写入或由 `load()` 恢复的条目会在到期时删除。lru-cache 则要从写入时
   起再等满一个 `ttl` 才删除。
+- 使用 `ttlAutopurge` 时，条目过期不会中止正在进行的 `fetch()`。新取得的值会获得新的 TTL；如果 fetch
+  失败而保留了旧值，则在下一个区间内删除。lru-cache 会删除该条目并中止 fetch。
 - 在 `perf` 时钟上从时刻 `0` 开始计算 TTL 的条目同样会过期，lru-cache 把这类条目当作没有 TTL。`dump()`
   对没有 TTL 的条目给出 `ttl: 0`，而 lru-cache 可能给出 `ttl: undefined, start: NaN`。
 

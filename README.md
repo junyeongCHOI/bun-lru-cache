@@ -111,6 +111,9 @@ Differences:
   return an expired entry, but until it is deleted it counts toward `size` and `dispose` waits.
 - With `ttlAutopurge`, entries set with `start` or restored by `load()` are purged when they
   expire. lru-cache waits a full `ttl` from the time they were added.
+- With `ttlAutopurge`, a `fetch()` still running when its entry expires is not aborted. A new value
+  gets a new TTL, and a stale value kept after a failed fetch is deleted within the next span.
+  lru-cache deletes the entry and aborts the fetch.
 - An entry whose TTL starts at time `0` on the `perf` clock expires; lru-cache treats it as having
   no TTL. `dump()` gives `ttl: 0` for entries without a TTL, where lru-cache can give
   `ttl: undefined, start: NaN`.

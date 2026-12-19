@@ -113,6 +113,9 @@ TTL 정보, 크기, fetch 진행 상태가 들어갑니다.
   읽기로 돌려주는 일은 없지만, 지워지기 전까지는 `size`에 포함되고 `dispose` 호출도 그때까지 미뤄집니다.
 - `ttlAutopurge`를 쓸 때 `start`를 지정해 넣거나 `load()`로 복원한 항목은 만료 시각에 지웁니다.
   lru-cache는 항목을 넣은 시점부터 `ttl`이 다 지나야 지웁니다.
+- `ttlAutopurge`를 쓸 때 항목이 만료되어도 진행 중인 `fetch()`는 중단하지 않습니다. 새로 받은 값에는
+  TTL이 새로 적용되고, fetch가 실패해 오래된 값이 남으면 다음 구간 안에 지웁니다. lru-cache는 항목을
+  지우고 fetch를 중단합니다.
 - `perf` 시계로 시각 `0`에 TTL이 시작된 항목도 만료됩니다. lru-cache는 이런 항목을 TTL이 없는
   항목으로 처리합니다. `dump()`는 TTL이 없는 항목에 `ttl: 0`을 넣지만, lru-cache는
   `ttl: undefined, start: NaN`을 넣을 수 있습니다.

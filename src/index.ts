@@ -693,11 +693,12 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     return e !== undefined && e[i]! < this.#clock()
   }
 
-  #setTTL(i: number, ttl: number, start?: number) {
-    const now = this.#perf.now()
+  #setTTL(i: number, ttl: number, start = this.#perf.now()) {
+    // a NaN start never expires, as in lru-cache
+    if (start !== start) ttl = 0
     this.#ttls![i] = ttl
-    this.#exp![i] = ttl ? (start ?? now) + ttl : Infinity
-    if (this.#buckets && ttl) this.#arm(i, this.#exp![i]!, ttl)
+    this.#exp![i] = ttl ? start + ttl : Infinity
+    if (this.#buckets && ttl) this.#arm(i, start + ttl, ttl)
   }
 
   // Age is reset lazily for autopurge: the slot's bucket lists it again when it runs.
@@ -752,11 +753,18 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     this.#buckets!.delete(t)
     const due = this.#due!
     for (const i of s) due[i] = 0
+    // The cached clock can lag and list expired slots here again, so it is brought up to date.
+    const now = this.#perf.now()
+    if (this.#now) this.#now = now
     let err: [unknown] | undefined
     for (const i of s) {
       const ttl = this.#ttls![i]!
-      if (this.#vals[i] === undefined || !ttl) continue
-      if (!this.#isStale(i)) this.#arm(i, this.#exp![i]!, ttl)
+      const v = this.#vals[i]
+      if (v === undefined || !ttl) continue
+      const exp = this.#exp![i]!
+      if (exp >= now) this.#arm(i, exp, ttl)
+      // a pending fetch is not aborted: checked again a span later, after it settles
+      else if (v instanceof BF) this.#arm(i, now, ttl)
       else
         try {
           this.#delete(this.#keys[i]!, 'expire')
@@ -890,7 +898,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   #clear(reason: LRUCache.DisposeReason) {
     this.#moves++
     if (this.#dispose || this.#disposed || this.#fetchMethod) {
-      for (let n = this.#walk(true, true, false), i: number; (i = n()) !== -1; ) this.#drop(i, this.#keys[i]!, reason)
+      for (let n = this.#walk(true, true), i: number; (i = n()) !== -1; ) this.#drop(i, this.#keys[i]!, reason)
     }
     this.#map.clear()
     this.#keys.length = this.#vals.length = 0
@@ -923,12 +931,18 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
   /** Delete all stale entries. Returns `true` if any were deleted. */
   purgeStale(): boolean {
     let deleted = false
+    let err: [unknown] | undefined
     for (let n = this.#walk(true, true, false), i: number; (i = n()) !== -1; ) {
       if (this.#isStale(i)) {
-        this.#delete(this.#keys[i]!, 'expire')
+        try {
+          this.#delete(this.#keys[i]!, 'expire')
+        } catch (e) {
+          err ??= [e]
+        }
         deleted = true
       }
     }
+    if (err) throw err[0]
     return deleted
   }
 
@@ -1019,7 +1033,7 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
     const e: LRUCache.Entry<V> = { value }
     const t = this.#ttls?.[i]
     if (t) {
-      e.ttl = this.#exp![i]! - this.#perf.now()
+      e.ttl = this.#exp![i]! - this.#clock()
       e.start = Date.now()
     }
     if (this.#sizes) e.size = this.#sizes[i]
@@ -1524,12 +1538,21 @@ export class LRUCache<K extends {}, V extends {}, FC = unknown> {
 
   /** Clear the cache and add the entries of a `dump()`. */
   load(arr: [K, LRUCache.Entry<V>][]): void {
-    this.clear()
-    for (const [key, entry] of arr) {
-      const o: LRUCache.SetOptions<K, V, FC> = { ...entry }
-      // convert the portable timestamp to this cache's clock
-      if (o.start) o.start = this.#perf.now() - (Date.now() - o.start)
-      this.#set(key, entry.value, o)
+    let err: [unknown] | undefined
+    try {
+      this.clear()
+    } catch (e) {
+      err = [e]
     }
+    // converts the portable timestamps to this cache's clock
+    const off = this.#perf.now() - Date.now()
+    for (const [key, e] of arr) {
+      try {
+        this.#set(key, e.value, { ttl: e.ttl, start: e.start ? e.start + off : e.start, size: e.size })
+      } catch (x) {
+        err ??= [x]
+      }
+    }
+    if (err) throw err[0]
   }
 }
