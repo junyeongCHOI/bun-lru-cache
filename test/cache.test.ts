@@ -215,6 +215,44 @@ test('maxSize evicts by size', () => {
   assert.equal(d.calculatedSize, 0)
 })
 
+test('sizes above the safe integer range keep individual units through eviction and deletion', () => {
+  const maxSize = 2 ** 54
+  const c = new LRUCache<string, number>({ maxSize, sizeOf: v => v })
+  c.set('a', maxSize).set('b', 1)
+  assert.deepEqual([...c], [['b', 1]])
+  c.set('b', 2 ** 53).set('c', 1)
+  c.delete('b')
+  assert.equal(c.calculatedSize, 1)
+  c.clear()
+  c.set('a', 1).set('b', 1).set('b', maxSize)
+  assert.deepEqual([...c], [['b', maxSize]])
+})
+
+test('a single slot keeps the exact size when replacing a large entry', () => {
+  const c = new LRUCache<string, number>({ max: 1, maxSize: Number.MAX_VALUE, sizeOf: v => v })
+  c.set('a', Number.MAX_VALUE).set('b', 1)
+  assert.deepEqual([...c], [['b', 1]])
+  assert.equal(c.calculatedSize, 1)
+  c.set('b', Number.MAX_VALUE)
+  assert.equal(c.calculatedSize, Number.MAX_VALUE)
+  c.delete('b')
+  assert.equal(c.calculatedSize, 0)
+})
+
+test('sizeOf can grow storage and insert the key being updated', () => {
+  const c: LRUCache<number, number> = new LRUCache({
+    maxSize: 40,
+    sizeOf(v) {
+      if (v === 5) for (let i = 0; i < 17; i++) c.set(i, 1)
+      return v
+    },
+  })
+  c.set(16, 5)
+  assert.equal(c.calculatedSize, 21)
+  c.set(17, 40)
+  assert.deepEqual([...c], [[17, 40]])
+})
+
 test('rejects bad sizes and leaves the cache unchanged', () => {
   for (const size of [0, -1, 1.5, NaN, '1']) {
     const c = new LRUCache<string, number>({ maxSize: 10, sizeOf: () => size as number })

@@ -31,8 +31,8 @@ export interface Options<K, V> {
 
 type Slots = Uint16Array | Uint32Array
 type Timer = ReturnType<typeof setTimeout>
-// autopurge: one timer, and the slots it checks
-type Bucket = [Timer, number[]]
+// The timer handle is pending during registration.
+type Bucket = [Timer | undefined, number[]]
 // p is unset while fetchMethod runs, until it first awaits
 type Load<V> = { ac: AbortController; p?: Promise<V | undefined> }
 
@@ -50,7 +50,7 @@ const HITS = 128
 const NO_HITS = new Int32Array(0)
 
 const orphans = new FinalizationRegistry<Map<number, Bucket>>(buckets => {
-  for (const b of buckets.values()) clearTimeout(b[0])
+  for (const b of buckets.values()) if (b[0] !== undefined) clearTimeout(b[0])
 })
 
 // Autopurge puts entries that expire in the same span in one bucket with one timer. A span is the
@@ -98,11 +98,11 @@ export class LRUCache<K extends {}, V extends {}> {
   #hits = NO_HITS
   #n = 0
   #sizes?: Float64Array
-  #total = 0
+  #total: number | bigint = 0
   // expiry time per slot (Infinity: none)
   #exp?: Float64Array
-  // cached clock reading, cleared by a timer (0: none)
-  #now = 0
+  // A clock reading of zero is valid.
+  #now?: number
   // autopurge buckets, keyed by the time their span ends
   #buckets?: Map<number, Bucket>
   // per slot: the bucket it is listed in (0: none) and its index there. A slot keeps its listing
@@ -143,6 +143,7 @@ export class LRUCache<K extends {}, V extends {}> {
     this.#next = new Uint16Array(this.#cap)
     this.#prev = new Uint16Array(this.#cap)
     if (maxSize) {
+      if (maxSize > Number.MAX_SAFE_INTEGER && this.#limit > 1) this.#total = 0n
       this.#sizeOf = sizeOf
       this.#sizes = new Float64Array(this.#cap)
     }
@@ -166,7 +167,12 @@ export class LRUCache<K extends {}, V extends {}> {
 
   /** Total size of all entries, with `maxSize`. */
   get calculatedSize(): number {
-    return this.#total
+    return Number(this.#total)
+  }
+
+  // Above the safe integer range, even a one-unit eviction must affect the total.
+  #sum(delta: number) {
+    return typeof this.#total === 'bigint' ? this.#total + BigInt(delta) : this.#total + delta
   }
 
   // ---- slots ----
@@ -258,7 +264,7 @@ export class LRUCache<K extends {}, V extends {}> {
     this.#map.delete(k)
     this.#head = this.#next[h]!
     this.#size--
-    if (this.#sizes) this.#total -= this.#sizes[h]!
+    if (this.#sizes) this.#total = this.#sum(-this.#sizes[h]!)
     return h
   }
 
@@ -278,7 +284,7 @@ export class LRUCache<K extends {}, V extends {}> {
     }
     this.#size--
     this.#free.push(i)
-    if (this.#sizes) this.#total -= this.#sizes[i]!
+    if (this.#sizes) this.#total = this.#sum(-this.#sizes[i]!)
   }
 
   #queue(v: V | undefined, k: K | undefined, reason: DisposeReason) {
@@ -292,11 +298,13 @@ export class LRUCache<K extends {}, V extends {}> {
 
   // Run dispose for the removed entries, after the operation that removed them. Entries removed
   // by a dispose call join the same queue. The first error is rethrown once all have run.
-  #flush() {
-    if (this.#flushing || this.#dn === 0) return
+  #flush(err?: [unknown]) {
+    if (this.#flushing || this.#dn === 0) {
+      if (err) throw err[0]
+      return
+    }
     this.#flushing = true
     const q = this.#dq!
-    let err: [unknown] | undefined
     for (let j = 0; j < this.#dn; j += 3) {
       try {
         this.#dispose!(q[j] as V, q[j + 1] as K, q[j + 2] as DisposeReason)
@@ -316,7 +324,7 @@ export class LRUCache<K extends {}, V extends {}> {
 
   #initTTL() {
     this.#plain = false
-    this.#exp = new Float64Array(this.#cap).fill(Infinity)
+    this.#exp = new Float64Array(this.#cap).fill(Infinity, 0, this.#keys.length)
     if (this.#autopurge) {
       this.#buckets = new Map()
       this.#due = new Float64Array(this.#cap)
@@ -330,7 +338,7 @@ export class LRUCache<K extends {}, V extends {}> {
   #time() {
     const n = this.#perf.now()
     if (this.#cached) {
-      if (this.#now === 0) unref(setTimeout(() => (this.#now = 0), 1))
+      if (this.#now === undefined) unref(setTimeout(() => (this.#now = undefined), 1))
       this.#now = n
     }
     return n
@@ -339,12 +347,15 @@ export class LRUCache<K extends {}, V extends {}> {
   // For reads. The cached reading lags during synchronous work, so expired entries may live on
   // until it ends, as in lru-cache. Expiry times are counted from fresh readings.
   #clock() {
-    return this.#now !== 0 ? this.#now : this.#time()
+    return this.#now ?? this.#time()
   }
 
-  #expired(i: number) {
-    const e = this.#exp![i]!
-    return e !== Infinity && e < this.#clock()
+  // A custom clock may delete the key, reuse its slot or renew its expiry.
+  #live(i: number, k: K): boolean | undefined {
+    if (this.#exp![i] === Infinity) return true
+    const now = this.#clock()
+    if (this.#map.get(k) !== i) return
+    return !(this.#exp![i]! < now)
   }
 
   // now: a fresh reading, unless ttl is 0
@@ -352,12 +363,26 @@ export class LRUCache<K extends {}, V extends {}> {
     if (!this.#exp) this.#initTTL()
     const exp = ttl === 0 ? Infinity : now + ttl
     this.#exp![i] = exp
-    if (this.#buckets && exp !== Infinity) this.#arm(i, exp, ttl, now)
+    if (this.#buckets && exp !== Infinity) {
+      const err = this.#arm(i, exp, ttl, now)
+      // The write and any eviction have already committed.
+      if (err) this.#flush(err)
+    }
+  }
+
+  // Keep even a thrown undefined until the other timers and disposals are handled.
+  #cancelTimer(timer: Timer | undefined): [unknown] | undefined {
+    if (timer === undefined) return
+    try {
+      clearTimeout(timer)
+    } catch (e) {
+      return [e]
+    }
   }
 
   // List slot i in the bucket whose span holds exp. A slot listed in an earlier bucket stays there.
   // now is a fresh reading and exp is later.
-  #arm(i: number, exp: number, ttl: number, now: number) {
+  #arm(i: number, exp: number, ttl: number, now: number): [unknown] | undefined {
     const g = span(ttl)
     // at least g: 0 in #due means unlisted
     const t = Math.floor(Math.max(exp, 0) / g) * g + g
@@ -366,41 +391,57 @@ export class LRUCache<K extends {}, V extends {}> {
     if (d !== 0 && d <= t) return
     const buckets = this.#buckets!
     const pos = this.#pos!
+    let cancel: Timer | undefined
     if (d !== 0) {
       // Listed in a later bucket: move the last slot of its list into its place.
       const b = buckets.get(d)!
       const last = b[1].pop()!
       if (b[1].length === 0) {
-        clearTimeout(b[0])
+        cancel = b[0]
         buckets.delete(d)
       } else if (last !== i) {
         b[1][pos[i]!] = last
         pos[last] = pos[i]!
       }
     }
+    // Publish the complete listing before timer hooks can reenter the cache.
     due[i] = t
     let b = buckets.get(t)
-    if (b === undefined) {
-      // A delay above 2^31-1 fires at once, so it is clamped; a timer that runs early lists its
-      // slots again.
-      const ms = Math.min(Math.ceil(t - now), 0x7fffffff)
-      buckets.set(t, (b = [unref(setTimeout(LRUCache.#fire, ms, this.#self!, t)), []]))
-    }
+    const start = b === undefined
+    if (!b) buckets.set(t, (b = [undefined, []]))
     pos[i] = b[1].push(i) - 1
+    const err = this.#cancelTimer(cancel)
+    if (!start || buckets.get(t) !== b) return err
+    try {
+      // An early timer lists its slots again if the delay was clamped.
+      const ms = Math.min(Math.ceil(t - now), 0x7fffffff)
+      const timer = setTimeout(LRUCache.#fire, ms, this.#self!, t, b)
+      if (buckets.get(t) === b) {
+        b[0] = timer
+        unref(timer)
+      } else clearTimeout(timer)
+    } catch (e) {
+      // Release only this failed registration so a later write can retry.
+      if (buckets.get(t) === b && b[0] === undefined) {
+        buckets.delete(t)
+        for (const slot of b[1]) this.#due![slot] = 0
+      }
+      return err ?? [e]
+    }
+    return err
   }
 
   // static, so timers hold the WeakRef and not the cache
-  static #fire(self: WeakRef<LRUCache<any, any>>, t: number) {
+  static #fire(self: WeakRef<LRUCache<any, any>>, t: number, bucket: Bucket) {
     const c = self.deref()
-    if (c) c.#purge(t)
+    if (c) c.#purge(t, bucket)
   }
 
   // Delete the expired entries of bucket t and list the others again. Every slot is unlisted
   // first, so a dispose callback that sets or deletes cannot change this list.
-  #purge(t: number) {
-    const b = this.#buckets!.get(t)
-    // gone if this timer already ran and threw: some timer mocks run it again
-    if (b === undefined) return
+  #purge(t: number, b: Bucket) {
+    // A cancelled timer may still run after the deadline has been reused.
+    if (this.#buckets!.get(t) !== b) return
     const s = b[1]
     this.#buckets!.delete(t)
     const due = this.#due!
@@ -408,14 +449,17 @@ export class LRUCache<K extends {}, V extends {}> {
     // after the bucket is gone: if the clock throws, its entries expire when read, or are listed
     // again when set
     const now = this.#time()
+    let err: [unknown] | undefined
     for (const i of s) {
       if (this.#vals[i] === undefined) continue
       const exp = this.#exp![i]!
       if (exp === Infinity) continue
-      if (exp >= now) this.#arm(i, exp, exp - now, now)
-      else this.#remove(i, this.#keys[i]!, 'expire')
+      if (exp >= now) {
+        const failure = this.#arm(i, exp, exp - now, now)
+        err ??= failure
+      } else this.#remove(i, this.#keys[i]!, 'expire')
     }
-    if (this.#dq) this.#flush()
+    this.#flush(err)
   }
 
   // ---- read ----
@@ -424,7 +468,11 @@ export class LRUCache<K extends {}, V extends {}> {
   get(k: K): V | undefined {
     const i = this.#map.get(k)
     if (i === undefined) return
-    if (this.#exp !== undefined && this.#expired(i)) return this.#expire(i)
+    if (this.#exp) {
+      const live = this.#live(i, k)
+      if (live === undefined) return
+      if (!live) return this.#expire(i)
+    }
     this.#hit(i)
     return this.#vals[i]
   }
@@ -437,7 +485,7 @@ export class LRUCache<K extends {}, V extends {}> {
   /** The value, without changing recency. */
   peek(k: K): V | undefined {
     const i = this.#map.get(k)
-    if (i === undefined || (this.#exp !== undefined && this.#expired(i))) return
+    if (i === undefined || (this.#exp !== undefined && !this.#live(i, k))) return
     return this.#vals[i]
   }
 
@@ -445,7 +493,7 @@ export class LRUCache<K extends {}, V extends {}> {
   has(k: K): boolean {
     const i = this.#map.get(k)
     if (i === undefined) return false
-    return this.#exp === undefined || !this.#expired(i)
+    return this.#exp === undefined || this.#live(i, k) === true
   }
 
   /**
@@ -455,7 +503,9 @@ export class LRUCache<K extends {}, V extends {}> {
   ttlOf(k: K): number {
     const i = this.#map.get(k)
     if (i === undefined) return 0
-    return this.#exp ? Math.max(this.#exp[i]! - this.#clock(), 0) : Infinity
+    if (!this.#exp) return Infinity
+    const now = this.#clock()
+    return this.#map.get(k) === i ? Math.max(this.#exp[i]! - now, 0) : 0
   }
 
   // ---- write ----
@@ -483,15 +533,16 @@ export class LRUCache<K extends {}, V extends {}> {
       return this
     }
     if (ttl !== 0 && !(typeof ttl === 'number' && ttl > 0)) throw new TypeError('ttl must be a non-negative number')
-    const sizes = this.#sizes
     let size = 0
-    if (sizes) {
+    if (this.#sizes) {
       size = this.#sizeOf!(v, k)
       if (!(Number.isInteger(size) && size > 0)) throw new TypeError('sizeOf must return a positive integer')
     }
     // callbacks and the clock come first, so one that throws leaves the cache unchanged
     const now = ttl === 0 ? 0 : this.#time()
     if (this.#loads) this.#cancel(k)
+    // sizeOf, the clock or an abort listener may have grown the arrays.
+    const sizes = this.#sizes
     let i = this.#map.get(k)
     if (sizes && size > this.maxSize) {
       if (i !== undefined) this.#remove(i, k, 'set')
@@ -504,7 +555,7 @@ export class LRUCache<K extends {}, V extends {}> {
         const old = this.#vals[i]!
         this.#vals[i] = v
         if (sizes) {
-          this.#total -= sizes[i]!
+          this.#total = this.#sum(-sizes[i]!)
           sizes[i] = 0
           this.#fit(size)
         }
@@ -512,7 +563,7 @@ export class LRUCache<K extends {}, V extends {}> {
       }
       if (sizes) {
         this.#sizes![i] = size
-        this.#total += size
+        this.#total = this.#sum(size)
       }
       if (ttl !== 0 || this.#exp) this.#setTTL(i, ttl, now)
     }
@@ -523,7 +574,7 @@ export class LRUCache<K extends {}, V extends {}> {
   // Evict until an entry of this size fits. An entry being replaced counts as size 0 and is most
   // recently used, so it goes last, and only once the others leave room.
   #fit(size: number) {
-    while (this.#total + size > this.maxSize) {
+    while (this.#sum(size) > this.maxSize) {
       const h = this.#evict()
       this.#keys[h] = this.#vals[h] = undefined
       this.#free.push(h)
@@ -560,15 +611,20 @@ export class LRUCache<K extends {}, V extends {}> {
     this.#map.clear()
     this.#keys.length = this.#vals.length = 0
     this.#free.length = 0
-    this.#head = this.#tail = this.#size = this.#total = 0
-    if (this.#buckets) {
-      for (const [timer, s] of this.#buckets.values()) {
-        clearTimeout(timer)
-        for (const i of s) this.#due![i] = 0
-      }
+    this.#head = this.#tail = this.#size = 0
+    this.#total = typeof this.#total === 'bigint' ? 0n : 0
+    let err: [unknown] | undefined
+    if (this.#buckets?.size) {
+      // A cancellation hook can reuse the same slot and deadline.
+      const old = [...this.#buckets.values()]
       this.#buckets.clear()
+      for (const [, slots] of old) for (const i of slots) this.#due![i] = 0
+      for (const [timer] of old) {
+        const failure = this.#cancelTimer(timer)
+        err ??= failure
+      }
     }
-    if (this.#dq) this.#flush()
+    this.#flush(err)
   }
 
   // ---- fetch / memo ----
@@ -640,7 +696,7 @@ export class LRUCache<K extends {}, V extends {}> {
         n--
         const s = i
         i = this.#prev[s]!
-        if (this.#vals[s] !== undefined && (this.#exp === undefined || !this.#expired(s))) return s
+        if (this.#vals[s] !== undefined && (this.#exp === undefined || this.#live(s, this.#keys[s]!))) return s
       }
       return -1
     }

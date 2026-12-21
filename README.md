@@ -11,6 +11,18 @@ English | [한국어](docs/README.ko.md) | [日本語](docs/README.ja.md) | [简
 > [lru-cache](https://github.com/isaacs/node-lru-cache) v11 API as a drop-in replacement:
 > `npm install bun-lru-cache@1`.
 
+## What changed in 2.1.0
+
+- Size limits above `Number.MAX_SAFE_INTEGER` now account for every unit during replacement and eviction.
+  Multi-entry caches use an exact integer total internally. A cache with `max: 1` only needs the size of
+  its one entry. `calculatedSize` remains a JavaScript number and can round very large totals.
+- Setting the first TTL initializes expiry times only through the last slot in use, including gaps left
+  by deletions. This saves work when the cache has spare capacity.
+- Reads recheck the entry if the clock can change it. Timer failures no longer skip pending disposal
+  callbacks, and a stale timer cannot remove a new entry with the same deadline.
+
+The speed and memory figures below were measured before 2.1.0 at commit `7348acb`.
+
 - On Bun a `get` hit is 2.3 to 3.2 times as fast as in lru-cache, and a `set` 1.1 to 1.9 times. On
   Node, a `get` hit is 1.1 to 1.5 times as fast and a `set` up to 1.6 times. The one slower case is a `get`
   miss on Bun, by 0.2 ns.
@@ -23,7 +35,7 @@ English | [한국어](docs/README.ko.md) | [日本語](docs/README.ja.md) | [简
   33.0 MB.
 - An empty cache allocates no per-entry storage. `new LRUCache({ max: 100_000 })` takes 61 ns on
   Node, where lru-cache takes 3.3 ms.
-- One source file of 665 lines, types included.
+- One source file of 721 lines, types included.
 - Tested against a reference LRU on random operations, and unit tests cover every line.
 
 ## Install
@@ -152,7 +164,7 @@ A `Map` gives the slot number of each key. Slot `i` of every array below belongs
 - Storage grows on demand. The arrays start at 16 slots and double up to `max`, so the constructor
   allocates nothing per entry. Deleted slots go on a free list, and a full cache reuses the slot it
   evicts.
-- Each entry stores its expiry time, so an expiry check is one read and one compare.
+- Each entry stores its expiry time. A custom clock can change the cache during a read.
 - On a cache that has used no TTL, sizes, `dispose` or `fetchMethod`, `set()` takes a short path
   that the JIT can inline. Other features run only after a check of one field.
 - Removed entries are queued, and `dispose` runs for each once the operation is done, so a callback
@@ -226,7 +238,7 @@ npm test  # node --test, then bun test
 - Random operations run on the cache and on a reference LRU, a `Map` kept in recency order, and the
   results, sizes and order are compared. They run on caches below and above 65,536 entries, so
   both the direct and the batched paths are checked.
-- Unit tests cover 100% of the lines and 99.2% of the branches in `src/index.ts`.
+- Unit tests cover 100% of the lines and 99.64% of the branches in `src/index.ts`.
 - Every test runs on both Node and Bun.
 
 ## FAQ
@@ -234,7 +246,7 @@ npm test  # node --test, then bun test
 ### Should I use version 1 or 2?
 
 Version 1 if your code uses the lru-cache API and you want to keep it. Version 2 if you can adopt
-its API: it has the same core, is faster on large caches, and its source is 665 lines, where
+its API: it has the same core, is faster on large caches, and its source is 721 lines, where
 version 1 has 1,562.
 
 ### Is the order still exact when hits are batched?

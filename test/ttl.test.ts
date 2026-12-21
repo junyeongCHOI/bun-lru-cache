@@ -41,6 +41,25 @@ const withTimers = (fn: () => void) => {
   }
 }
 
+type TimerGlobals = {
+  setTimeout: (fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => ReturnType<typeof setTimeout>
+  clearTimeout: typeof clearTimeout
+}
+
+const withTimerOverride = <K extends keyof TimerGlobals>(
+  name: K, wrap: (original: TimerGlobals[K], restore: () => void) => TimerGlobals[K], run: () => void,
+) => {
+  const timers: TimerGlobals = globalThis
+  const original = timers[name]
+  const restore = () => { timers[name] = original }
+  try {
+    timers[name] = wrap(original, restore)
+    run()
+  } finally {
+    restore()
+  }
+}
+
 test('entries expire after their ttl', () => {
   const log: unknown[] = []
   const { c, perf } = setup({ dispose: (_v, k, r) => log.push([k, r]) })
@@ -94,6 +113,18 @@ test('a cache with no default ttl takes per-entry ones', () => {
   assert.equal(c.ttlOf('a'), Infinity)
 })
 
+test('the first TTL preserves untimed entries beyond deleted slots', () => {
+  const { c, perf } = setup({ ttl: 0 })
+  c.set('a', 1).set('b', 2).set('c', 3)
+  c.delete('a')
+  c.set('b', 2, 10)
+  c.set('d', 4)
+  perf.t += 11
+  assert.equal(c.get('b'), undefined)
+  assert.equal(c.ttlOf('c'), Infinity)
+  assert.equal(c.ttlOf('d'), Infinity)
+})
+
 test('TTLs survive storage growth', () => {
   const { c, perf } = setup({ max: 100, ttl: 0 })
   for (let i = 0; i < 50; i++) c.set(String(i), i, i + 1)
@@ -102,10 +133,45 @@ test('TTLs survive storage growth', () => {
   assert.equal([...c.keys()].length, 26)
 })
 
+test('a clock can delete, replace or renew the entry being read', () => {
+  let change: (() => void) | undefined
+  const c: LRUCache<string, number> = new LRUCache({
+    max: 1, ttl: 1,
+    perf: { now() {
+      const run = change
+      change = undefined
+      run?.()
+      return run ? 2 : 0
+    } },
+  })
+  c.set('a', 1)
+  change = () => c.delete('a')
+  assert.equal(c.get('a'), undefined)
+  assert.equal(c.size, 0)
+  for (const check of [
+    () => assert.equal(c.get('a'), undefined),
+    () => assert.equal(c.peek('a'), undefined),
+    () => assert.equal(c.has('a'), false),
+    () => assert.equal(c.ttlOf('a'), 0),
+    () => assert.deepEqual([...c], []),
+  ]) {
+    c.set('a', 1, 10)
+    change = () => c.set('b', 2, 0)
+    check()
+    assert.equal(c.get('b'), 2)
+  }
+  c.set('a', 1)
+  change = () => c.set('a', 3, 0)
+  assert.equal(c.get('a'), 3)
+  c.set('a', 1)
+  change = () => c.set('a', 4, 10)
+  assert.equal(c.ttlOf('a'), 8)
+})
+
 test('the default clock is read at most once per ms', () => {
   withTimers(() => {
     let reads = 0
-    let t = 1000
+    let t = 0
     const restore = fakeNow(() => (reads++, t))
     try {
       const c = new LRUCache<string, number>({ max: 10, ttl: 100 })
@@ -169,6 +235,100 @@ test('autopurge deletes entries when they expire', () => {
     assert.equal(c.get('f'), 8)
     assert.equal(mock.timers.runAll(), undefined)
     assert.equal(c.size, 1)
+  })
+})
+
+test('reentrant timer registration preserves keys with the same or an earlier deadline', () => {
+  for (const ttl of [5, 10]) withTimers(() => {
+    const { c, tick } = setup({ autopurge: true })
+    withTimerOverride('setTimeout', (schedule, restore) => (...args) => {
+      restore()
+      c.set('a', 2, ttl).set('b', 3, ttl)
+      return schedule(...args)
+    }, () => c.set('a', 1))
+    assert.deepEqual([...c], [['b', 3], ['a', 2]])
+    tick(ttl)
+    assert.equal(c.size, 2)
+    tick(1)
+    assert.equal(c.size, 0)
+  })
+})
+
+test('clearing during unref detaches the timer from a reused deadline', () => {
+  const { c, perf } = setup({ autopurge: true })
+  const callbacks: (() => void)[] = []
+  let cancelled = 0
+  withTimerOverride('setTimeout', () => (fn, _ms, ...args) => {
+    const first = callbacks.push(() => fn(...args)) === 1
+    return { unref() { if (first) c.clear() } } as ReturnType<typeof setTimeout>
+  }, () => withTimerOverride('clearTimeout', () => () => { cancelled++ }, () => {
+    c.set('a', 1).set('b', 2)
+    assert.equal(cancelled, 1)
+    perf.t += 11
+    callbacks[0]!()
+    assert.equal(c.size, 1)
+    callbacks[1]!()
+    assert.equal(c.size, 0)
+  }))
+})
+
+test('failed rearming lets other keys expire and the same deadline be retried', () => {
+  withTimers(() => {
+    const expired: string[] = []
+    const { c, tick } = setup({
+      autopurge: true,
+      dispose: (_v, k, reason) => { if (reason === 'expire') expired.push(k) },
+    })
+    c.set('a', 1).set('b', 2).set('a', 1, 20)
+    const failure = new Error('failed to rearm')
+    withTimerOverride('setTimeout', () => () => { throw failure },
+      () => assert.throws(() => tick(11), error => error === failure))
+    assert.deepEqual(expired, ['b'])
+    assert.equal(c.size, 1)
+    assert.equal(c.ttlOf('a'), 9)
+    c.set('a', 1, 9)
+    tick(10)
+    assert.deepEqual(expired, ['b', 'a'])
+    assert.equal(c.size, 0)
+  })
+})
+
+test('a failed cancellation still moves a key to an earlier timer', () => {
+  for (const shared of [true, false]) withTimers(() => {
+    const { c, tick } = setup({ autopurge: true })
+    if (shared) c.set('a', 1)
+    c.set('b', 2, 20)
+    const failure = new Error('failed to cancel')
+    withTimerOverride('clearTimeout', cancel => timer => {
+      cancel(timer)
+      throw failure
+    }, () => assert.throws(() => c.set('b', 3), error => error === failure))
+    assert.equal(c.peek('b'), 3)
+    tick(11)
+    assert.equal(c.size, 0)
+  })
+})
+
+test('clear finishes cancelling and preserves a key added by the failing hook', () => {
+  withTimers(() => {
+    const events: [string, string][] = []
+    const { c, tick } = setup({ autopurge: true, dispose: (_v, k, reason) => { events.push([k, reason]) } })
+    c.set('a', 1).set('b', 2, 20)
+    const failure = new Error('first cancellation failed')
+    let calls = 0
+    withTimerOverride('clearTimeout', cancel => timer => {
+      cancel(timer)
+      if (++calls === 1) {
+        c.set('new', 3)
+        throw failure
+      }
+    }, () => assert.throws(() => c.clear(), error => error === failure))
+    assert.equal(calls, 2)
+    assert.deepEqual(events, [['a', 'delete'], ['b', 'delete']])
+    assert.deepEqual([...c], [['new', 3]])
+    tick(11)
+    assert.deepEqual(events, [['a', 'delete'], ['b', 'delete'], ['new', 'expire']])
+    assert.equal(c.size, 0)
   })
 })
 
