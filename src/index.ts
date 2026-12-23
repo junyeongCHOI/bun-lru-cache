@@ -334,7 +334,9 @@ export class LRUCache<K extends {}, V extends {}> {
     }
   }
 
-  // A fresh reading, which reads reuse until a timer clears it.
+  // A fresh reading, which reads reuse until a timer clears it. The cached reading lags during
+  // synchronous work, so expired entries may live on until it ends, as in lru-cache. Expiry times
+  // are counted from fresh readings.
   #time() {
     const n = this.#perf.now()
     if (this.#cached) {
@@ -344,18 +346,16 @@ export class LRUCache<K extends {}, V extends {}> {
     return n
   }
 
-  // For reads. The cached reading lags during synchronous work, so expired entries may live on
-  // until it ends, as in lru-cache. Expiry times are counted from fresh readings.
-  #clock() {
-    return this.#now ?? this.#time()
-  }
-
-  // A custom clock may delete the key, reuse its slot or renew its expiry.
+  // Taking a reading may run a custom clock or a timer hook, which can delete the key, reuse its
+  // slot or renew its expiry. A cached reading runs nothing, so the entry needs no second lookup.
   #live(i: number, k: K): boolean | undefined {
-    if (this.#exp![i] === Infinity) return true
-    const now = this.#clock()
+    const exp = this.#exp![i]!
+    if (exp === Infinity) return true
+    const now = this.#now
+    if (now !== undefined) return !(exp < now)
+    const fresh = this.#time()
     if (this.#map.get(k) !== i) return
-    return !(this.#exp![i]! < now)
+    return !(this.#exp![i]! < fresh)
   }
 
   // now: a fresh reading, unless ttl is 0
@@ -504,8 +504,10 @@ export class LRUCache<K extends {}, V extends {}> {
     const i = this.#map.get(k)
     if (i === undefined) return 0
     if (!this.#exp) return Infinity
-    const now = this.#clock()
-    return this.#map.get(k) === i ? Math.max(this.#exp[i]! - now, 0) : 0
+    const now = this.#now
+    if (now !== undefined) return Math.max(this.#exp[i]! - now, 0)
+    const fresh = this.#time()
+    return this.#map.get(k) === i ? Math.max(this.#exp[i]! - fresh, 0) : 0
   }
 
   // ---- write ----
@@ -684,35 +686,43 @@ export class LRUCache<K extends {}, V extends {}> {
 
   // ---- iteration ----
 
-  // A function that gives the slots from most to least recently used, skipping expired entries,
-  // then -1. It reads the next slot before giving one, so the caller may get or delete the entry
-  // it holds. Other changes during the walk may skip or repeat entries, but the walk always ends.
-  #walk(): () => number {
+  // Each walk goes from most to least recently used, skipping expired entries. It reads the next
+  // slot before yielding one, so the caller may get or delete the entry it holds. Other changes
+  // during the walk may skip or repeat entries, but the walk always ends.
+
+  // The slot to start from, once the pending hits are applied.
+  #newest(): number {
     if (this.#n !== 0) this.#drain()
-    let i = this.#tail
-    let n = this.#size
-    return () => {
-      while (n !== 0) {
-        n--
-        const s = i
-        i = this.#prev[s]!
-        if (this.#vals[s] !== undefined && (this.#exp === undefined || this.#live(s, this.#keys[s]!))) return s
-      }
-      return -1
-    }
+    return this.#tail
+  }
+
+  #shown(i: number): boolean {
+    return this.#vals[i] !== undefined && (this.#exp === undefined || this.#live(i, this.#keys[i]!) === true)
   }
 
   /** Entries from most to least recently used. */
   *entries(): Generator<[K, V]> {
-    for (let w = this.#walk(), i: number; (i = w()) !== -1; ) yield [this.#keys[i]!, this.#vals[i]!]
+    for (let i = this.#newest(), n = this.#size; n !== 0; n--) {
+      const s = i
+      i = this.#prev[s]!
+      if (this.#shown(s)) yield [this.#keys[s]!, this.#vals[s]!]
+    }
   }
 
   *keys(): Generator<K> {
-    for (let w = this.#walk(), i: number; (i = w()) !== -1; ) yield this.#keys[i]!
+    for (let i = this.#newest(), n = this.#size; n !== 0; n--) {
+      const s = i
+      i = this.#prev[s]!
+      if (this.#shown(s)) yield this.#keys[s]!
+    }
   }
 
   *values(): Generator<V> {
-    for (let w = this.#walk(), i: number; (i = w()) !== -1; ) yield this.#vals[i]!
+    for (let i = this.#newest(), n = this.#size; n !== 0; n--) {
+      const s = i
+      i = this.#prev[s]!
+      if (this.#shown(s)) yield this.#vals[s]!
+    }
   }
 
   [Symbol.iterator](): Generator<[K, V]> {

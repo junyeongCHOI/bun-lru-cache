@@ -35,7 +35,7 @@ The speed and memory figures below were measured before 2.1.0 at commit `7348acb
   33.0 MB.
 - An empty cache allocates no per-entry storage. `new LRUCache({ max: 100_000 })` takes 61 ns on
   Node, where lru-cache takes 3.3 ms.
-- One source file of 721 lines, types included.
+- One source file of 731 lines, types included.
 - Tested against a reference LRU on random operations, and unit tests cover every line.
 
 ## Install
@@ -246,7 +246,7 @@ npm test  # node --test, then bun test
 ### Should I use version 1 or 2?
 
 Version 1 if your code uses the lru-cache API and you want to keep it. Version 2 if you can adopt
-its API: it has the same core, is faster on large caches, and its source is 721 lines, where
+its API: it has the same core, is faster on large caches, and its source is 731 lines, where
 version 1 has 1,562.
 
 ### Is the order still exact when hits are batched?
