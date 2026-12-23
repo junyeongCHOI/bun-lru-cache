@@ -11,17 +11,9 @@ English | [한국어](docs/README.ko.md) | [日本語](docs/README.ja.md) | [简
 > [lru-cache](https://github.com/isaacs/node-lru-cache) v11 API as a drop-in replacement:
 > `npm install bun-lru-cache@1`.
 
-## What changed in 2.1.0
+## Highlights
 
-- Size limits above `Number.MAX_SAFE_INTEGER` now account for every unit during replacement and eviction.
-  Multi-entry caches use an exact integer total internally. A cache with `max: 1` only needs the size of
-  its one entry. `calculatedSize` remains a JavaScript number and can round very large totals.
-- Setting the first TTL initializes expiry times only through the last slot in use, including gaps left
-  by deletions. This saves work when the cache has spare capacity.
-- Reads recheck the entry if the clock can change it. Timer failures no longer skip pending disposal
-  callbacks, and a stale timer cannot remove a new entry with the same deadline.
-
-The speed and memory figures below were measured before 2.1.0 at commit `7348acb`.
+The speed and memory figures were measured before 2.1.0; see [Benchmarks](#benchmarks).
 
 - On Bun a `get` hit is 2.3 to 3.2 times as fast as in lru-cache, and a `set` 1.1 to 1.9 times. On
   Node, a `get` hit is 1.1 to 1.5 times as fast and a `set` up to 1.6 times. The one slower case is a `get`
@@ -37,6 +29,26 @@ The speed and memory figures below were measured before 2.1.0 at commit `7348acb
   Node, where lru-cache takes 3.3 ms.
 - One source file of 731 lines, types included.
 - Tested against a reference LRU on random operations, and unit tests cover every line.
+
+## What changed
+
+### 2.2.0
+
+- Reading an entry with a TTL takes one key lookup again; 2.1.0 made it two. Compared with 2.1.0, `get`
+  takes 11% less time on Node and 17% less on Bun, and `has` 29% and 24% less.
+- `keys()`, `values()` and `entries()` make fewer calls per entry. `keys()` takes 21% less time on Node
+  and 6% less on Bun, and in a cache with TTLs, 49% and 39% less.
+- The API and behavior are the same.
+
+### 2.1.0
+
+- Size limits above `Number.MAX_SAFE_INTEGER` now account for every unit during replacement and eviction.
+  Multi-entry caches use an exact integer total internally. A cache with `max: 1` only needs the size of
+  its one entry. `calculatedSize` remains a JavaScript number and can round very large totals.
+- Setting the first TTL initializes expiry times only through the last slot in use, including gaps left
+  by deletions. This saves work when the cache has spare capacity.
+- Reads recheck the entry if the clock can change it. Timer failures no longer skip pending disposal
+  callbacks, and a stale timer cannot remove a new entry with the same deadline.
 
 ## Install
 
@@ -164,7 +176,8 @@ A `Map` gives the slot number of each key. Slot `i` of every array below belongs
 - Storage grows on demand. The arrays start at 16 slots and double up to `max`, so the constructor
   allocates nothing per entry. Deleted slots go on a free list, and a full cache reuses the slot it
   evicts.
-- Each entry stores its expiry time. A custom clock can change the cache during a read.
+- Each entry stores its expiry time. A custom clock can change the cache during a read, so the key is
+  looked up again after the clock runs. A reused reading of the default clock needs no second lookup.
 - On a cache that has used no TTL, sizes, `dispose` or `fetchMethod`, `set()` takes a short path
   that the JIT can inline. Other features run only after a check of one field.
 - Removed entries are queued, and `dispose` runs for each once the operation is done, so a callback
@@ -181,6 +194,10 @@ A `Map` gives the slot number of each key. Slot `i` of every array below belongs
   through a `WeakRef`, so they never keep a dropped cache in memory.
 
 ## Benchmarks
+
+These figures are from commit `7348acb`, before 2.1.0. In a separate comparison with that commit, 2.2.0
+iterates faster and uses no more memory. An evicting `set` with `autopurge` is about 7% slower on Bun, and
+most other operations are within measurement noise.
 
 Apple M5, Node 22.21.1, Bun 1.4.5, measured with [mitata](https://github.com/evanwashere/mitata). Each cache
 holds 10,000 entries unless the row says otherwise, and each cell is a separate process running
